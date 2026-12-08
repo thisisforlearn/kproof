@@ -3,7 +3,7 @@
 #
 # Required environment:
 #   KERNEL_IMAGE - path to arch/x86/boot/bzImage
-#   INITRAMFS    - path to the initramfs cpio.gz
+#   INITRAMFS_IMAGE    - path to the initramfs cpio.gz
 #
 # Optional environment:
 #   SERIAL_LOG      - serial console log (default: ./serial.log)
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 : "${KERNEL_IMAGE:?KERNEL_IMAGE must point at the built bzImage}"
-: "${INITRAMFS:?INITRAMFS must point at the initramfs image}"
+: "${INITRAMFS_IMAGE:?INITRAMFS_IMAGE must point at the initramfs image}"
 
 SERIAL_LOG="${SERIAL_LOG:-serial.log}"
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-600}"
@@ -23,14 +23,14 @@ QEMU_PCI_DEVICE="${QEMU_PCI_DEVICE:-ne2k_pci}"
 
 command -v "$QEMU" >/dev/null 2>&1 || { echo "::error::$QEMU not found" >&2; exit 127; }
 [ -f "$KERNEL_IMAGE" ] || { echo "::error::$KERNEL_IMAGE not found" >&2; exit 1; }
-[ -f "$INITRAMFS" ] || { echo "::error::$INITRAMFS not found" >&2; exit 1; }
+[ -f "$INITRAMFS_IMAGE" ] || { echo "::error::$INITRAMFS_IMAGE not found" >&2; exit 1; }
 
 qemu_args=(
     -machine q35
     -m 2G
     -smp 2
     -kernel "$KERNEL_IMAGE"
-    -initrd "$INITRAMFS"
+    -initrd "$INITRAMFS_IMAGE"
     -append "console=ttyS0,115200 panic=-1 oops=panic loglevel=7"
     -device "$QEMU_PCI_DEVICE"
     -nographic
