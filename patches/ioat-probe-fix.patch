@@ -1,0 +1,47 @@
+dmaengine: ioat: reject non-memory BAR0 in ioat_pci_probe()
+
+ioat registers are MMIO, but pcim_iomap_regions() accepts an I/O port BAR
+as well: pci_iomap() then returns an ioport cookie (port + PIO_OFFSET)
+which the raw readb()/writel() accessors dereference as a pointer.
+
+A user can bind the driver to any PCI device through driver_override;
+when BAR0 is an I/O port BAR, the first register access in probe faults:
+
+  BUG: unable to handle page fault for address: 000000000001c008
+  #PF: supervisor read access in kernel mode
+  RAX: 000000000001c000
+  ...
+  ioat_pci_probe
+
+Reject a BAR0 that is not memory-mapped and large enough for the version
+register before mapping it.
+
+Reported-by: syzbot+79a6b3f7a8df01f58774@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=79a6b3f7a8df01f58774
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/dma/ioat/init.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/dma/ioat/init.c b/drivers/dma/ioat/init.c
+index a57024c..9ec311d 100644
+--- a/drivers/dma/ioat/init.c
++++ b/drivers/dma/ioat/init.c
+@@ -1355,6 +1355,17 @@ static int ioat_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (err)
+ 		return err;
+ 
++	/*
++	 * ioat registers are MMIO.  pci_iomap() returns a tiny ioport cookie
++	 * for an I/O port BAR, which readb()/writel() cannot dereference, so
++	 * refuse anything that is not a memory BAR0 big enough for the
++	 * version register.
++	 */
++	if (!(pci_resource_flags(pdev, IOAT_MMIO_BAR) & IORESOURCE_MEM))
++		return -ENODEV;
++	if (pci_resource_len(pdev, IOAT_MMIO_BAR) < IOAT_VER_OFFSET + 1)
++		return -ENODEV;
++
+ 	err = pcim_iomap_regions(pdev, 1 << IOAT_MMIO_BAR, DRV_NAME);
+ 	if (err)
+ 		return err;

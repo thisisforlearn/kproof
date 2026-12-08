@@ -1,0 +1,102 @@
+name: kernel-qemu
+
+# Boots a freshly built mainline kernel in QEMU with an emulated PCI device
+# that exposes an I/O-port BAR0, force-binds ioatdma to it, and checks the
+# serial console:
+#   baseline (no patch): must oops in ioat_pci_probe()
+#   patched  (patches/*.patch applied): must NOT oops, and the probe must
+#            reject the device
+#
+# The analyzed kernel snapshot is pinned by SHA by default; dispatch the
+# workflow with kernel_ref=master to test current mainline instead.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "Linux git ref/SHA to build (empty = analyzed snapshot 36727e33dc6a)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-repro:
+    name: ${{ matrix.apply_patch && 'patched' || 'baseline' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        apply_patch: [false, true]
+    steps:
+      - name: Checkout test repo
+        uses: actions/checkout@v4
+
+      - name: Install build and QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio flex kmod libelf-dev libssl-dev \
+            qemu-system-x86 busybox-static xz-utils
+
+      - name: Prepare paths
+        run: |
+          {
+            echo "LINUX_DIR=$RUNNER_TEMP/linux"
+            echo "BUILD_DIR=$RUNNER_TEMP/build"
+            echo "INITRAMFS_DIR=$RUNNER_TEMP/initramfs"
+            echo "INITRAMFS_IMAGE=$RUNNER_TEMP/initramfs.cpio.gz"
+            echo "SERIAL_LOG=$RUNNER_TEMP/serial.log"
+            echo "KERNEL_IMAGE=$RUNNER_TEMP/build/arch/x86/boot/bzImage"
+          } >> "$GITHUB_ENV"
+
+      - name: Clone Linux
+        env:
+          KERNEL_REF: ${{ inputs.kernel_ref || '36727e33dc6a7655d52370afb22696a0b418d70c' }}
+        run: |
+          git init "$LINUX_DIR"
+          git -C "$LINUX_DIR" remote add origin https://github.com/torvalds/linux.git
+          git -C "$LINUX_DIR" fetch --depth 1 origin "$KERNEL_REF"
+          git -C "$LINUX_DIR" checkout --detach FETCH_HEAD
+          git -C "$LINUX_DIR" log -1 --oneline
+
+      - name: Build kernel${{ matrix.apply_patch && ' with patch' || '' }}
+        timeout-minutes: 120
+        env:
+          APPLY_PATCH: ${{ matrix.apply_patch }}
+        run: bash ci/scripts/build-kernel.sh
+
+      - name: Build initramfs
+        run: |
+          BUSYBOX="$(dpkg -L busybox-static | grep -m1 '/busybox$')"
+          export BUSYBOX
+          bash ci/scripts/make-initramfs.sh
+
+      - name: Boot QEMU and capture serial console
+        run: bash ci/scripts/run-qemu.sh || true
+
+      - name: Evaluate serial log
+        if: always()
+        run: |
+          if [ ! -s "$SERIAL_LOG" ]; then
+            echo "::error::no serial log at $SERIAL_LOG"
+            exit 1
+          fi
+          if [ "${{ matrix.apply_patch }}" = "true" ]; then
+            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean
+          else
+            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash
+          fi
+
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-${{ matrix.apply_patch && 'patched' || 'baseline' }}
+          path: |
+            ${{ runner.temp }}/serial.log
+            ${{ runner.temp }}/build/.config
+          if-no-files-found: warn
+          retention-days: 14

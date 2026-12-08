@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Boot the built kernel + initramfs in QEMU and capture the serial console.
+#
+# Required environment:
+#   KERNEL_IMAGE - path to arch/x86/boot/bzImage
+#   INITRAMFS    - path to the initramfs cpio.gz
+#
+# Optional environment:
+#   SERIAL_LOG      - serial console log (default: ./serial.log)
+#   QEMU_TIMEOUT    - host-side wall-clock limit in seconds (default: 600)
+#   QEMU            - qemu binary (default: qemu-system-x86_64)
+#   QEMU_PCI_DEVICE - emulated PCI device with an I/O-port BAR0
+#                     (default: ne2k_pci)
+set -euo pipefail
+
+: "${KERNEL_IMAGE:?KERNEL_IMAGE must point at the built bzImage}"
+: "${INITRAMFS:?INITRAMFS must point at the initramfs image}"
+
+SERIAL_LOG="${SERIAL_LOG:-serial.log}"
+QEMU_TIMEOUT="${QEMU_TIMEOUT:-600}"
+QEMU="${QEMU:-qemu-system-x86_64}"
+QEMU_PCI_DEVICE="${QEMU_PCI_DEVICE:-ne2k_pci}"
+
+command -v "$QEMU" >/dev/null 2>&1 || { echo "::error::$QEMU not found" >&2; exit 127; }
+[ -f "$KERNEL_IMAGE" ] || { echo "::error::$KERNEL_IMAGE not found" >&2; exit 1; }
+[ -f "$INITRAMFS" ] || { echo "::error::$INITRAMFS not found" >&2; exit 1; }
+
+qemu_args=(
+    -machine q35
+    -m 2G
+    -smp 2
+    -kernel "$KERNEL_IMAGE"
+    -initrd "$INITRAMFS"
+    -append "console=ttyS0,115200 panic=-1 oops=panic loglevel=7"
+    -device "$QEMU_PCI_DEVICE"
+    -nographic
+    -no-reboot
+)
+
+echo "Running: $QEMU ${qemu_args[*]}"
+echo "Serial console -> $SERIAL_LOG"
+
+# -nographic multiplexes the serial console onto stdio.  The guest is
+# expected to power off (patched) or panic+reboot (baseline); -no-reboot makes
+# QEMU exit instead of rebooting.  timeout is the last-resort guard.
+set +e
+timeout --signal=TERM --kill-after=20 "$QEMU_TIMEOUT" \
+    "$QEMU" "${qemu_args[@]}" >"$SERIAL_LOG" 2>&1
+rc=$?
+set -e
+
+case "$rc" in
+    0)   echo "QEMU exited normally" ;;
+    124) echo "QEMU was killed after the ${QEMU_TIMEOUT}s timeout" ;;
+    137) echo "QEMU was force-killed after the ${QEMU_TIMEOUT}s timeout" ;;
+    *)   echo "QEMU exited with status $rc" ;;
+esac
+
+exit "$rc"

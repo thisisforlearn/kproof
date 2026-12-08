@@ -1,0 +1,6 @@
+# Kernel source snapshot - cloned separately, never committed (huge)
+/linux/
+
+# Local test scratch
+/artifacts/
+*.log
