@@ -50,6 +50,7 @@ jobs:
             echo "INITRAMFS_IMAGE=$RUNNER_TEMP/initramfs.cpio.gz"
             echo "SERIAL_LOG=$RUNNER_TEMP/serial.log"
             echo "KERNEL_IMAGE=$RUNNER_TEMP/build/arch/x86/boot/bzImage"
+            echo "QEMU_DEBUG_LOG=$RUNNER_TEMP/qemu-debug.log"
           } >> "$GITHUB_ENV"
 
       - name: Clone Linux
@@ -97,6 +98,7 @@ jobs:
           name: serial-${{ matrix.apply_patch && 'patched' || 'baseline' }}
           path: |
             ${{ runner.temp }}/serial.log
+            ${{ runner.temp }}/qemu-debug.log
             ${{ runner.temp }}/build/.config
           if-no-files-found: warn
           retention-days: 14
