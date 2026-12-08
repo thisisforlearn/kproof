@@ -99,6 +99,8 @@ jobs:
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/qemu-debug.log
+            ${{ runner.temp }}/build/arch/x86/boot/bzImage
+            ${{ runner.temp }}/initramfs.cpio.gz
             ${{ runner.temp }}/build/.config
           if-no-files-found: warn
           retention-days: 14

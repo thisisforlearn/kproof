@@ -38,7 +38,7 @@ qemu_args=(
     -nic none
     -nographic
     -no-reboot
-    -d guest_errors
+    -d int,guest_errors
     -D "$QEMU_DEBUG_LOG"
 )
 
