@@ -1,0 +1,32 @@
+DRAFT REPLY — do not send the ioat patch again; Dave Jiang's patch
+(https://lore.kernel.org/dmaengine/20261130162425.4155575-1-dave.jiang@intel.com/)
+already covers the same check and has Reviewed-by: Frank Li.
+Send this as a reply-all to Dave's "Does this address the issue?"
+message on your ioat thread (plain text, bottom-posted):
+
+---
+Hi Dave,
+
+thanks for pointing this out — yes, your patch addresses the same
+issue: the identical IORESOURCE_MEM check on BAR 0 in
+ioat_pci_probe(), landed at the same spot. Please drop mine as a
+duplicate.
+
+One small extra in mine was a BAR-length check
+(pci_resource_len() < IOAT_VER_OFFSET + 1) for a short memory BAR;
+happy to repost that as a delta on top of yours if you think it is
+worth it, otherwise no need to keep it.
+
+For what it is worth, I reproduced and verified this exact crash
+and fix in QEMU (baseline: oops at ioat_pci_probe, CR2 = port +
+PIO_OFFSET + IOAT_VER_OFFSET; with the check: probe rejects the
+device with -ENODEV, no oops), so:
+
+Tested-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+
+on your patch
+https://lore.kernel.org/dmaengine/20261130162425.4155575-1-dave.jiang@intel.com/
+
+Thanks,
+Vaibhav
+---
