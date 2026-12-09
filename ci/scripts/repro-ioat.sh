@@ -61,6 +61,12 @@ bar0_io_start() {
     [ -r "$res" ] || return 1
     read -r start end flags rest < "$res" || return 1
     [ -n "${start:-}" ] || return 1
+    [ -n "${flags:-}" ] || return 1
+    # The kernel prints "0x%016llx" values; strip the prefix for $((...)).
+    start=${start#0x}
+    flags=${flags#0x}
+    case "$start" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    case "$flags" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
     start=$((0x$start))
     flags=$((0x$flags))
     [ "$start" -ne 0 ] || return 1
