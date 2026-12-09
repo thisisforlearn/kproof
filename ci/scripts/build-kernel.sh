@@ -48,19 +48,18 @@ make O="$BUILD_DIR" defconfig
 
 CONFIG="$BUILD_DIR/.config"
 # Built-in config so the guest needs no module loading for the test path
-# (audit M2/M3). Loadable-module support is deliberately not enabled:
-# the guest loads no modules and only the bzImage is built, so it is
-# unneeded; every symbol below is forced/kept built-in and asserted
-# `=y` after olddefconfig.
+# (audit M2/M3). CONFIG_MODULES stays `=y` from defconfig but is unused
+# here: the guest loads no modules; needed paths are built-in. Every
+# symbol below is forced/kept built-in and asserted `=y` after
+# olddefconfig.
 #
-# Honest notes on two symbols (audit M7): the vendored repro text contains
-# no overlay mount and no fault-injection mount option, so neither
-# F2FS_FAULT_INJECTION nor OVERLAY_FS is claimed load-bearing for the
-# repro as written. Both are kept built-in anyway at ~zero cost: crash
-# logs for this bug family show fault-injection mount activity (and any
-# overlay stacking may have been lost in repro generation, which is a
-# repro issue, not a harness one). Removing them later would be a safe
-# optimisation, not a correctness fix.
+# Honest notes on two symbols: the repro arms f2fs fault injection via
+# mount options, so F2FS_FAULT_INJECTION is load-bearing and must stay
+# built-in. The repro does not mount overlayfs; OVERLAY_FS is kept
+# built-in at ~zero cost as insurance only. Boot-path configs
+# (BLK_DEV_INITRD/RD_GZIP for the gzipped initramfs,
+# SERIAL_8250/SERIAL_8250_CONSOLE for console=ttyS0, BINFMT_SCRIPT for
+# the #! /init) are likewise forced and asserted =y (audit2 m2).
 scripts/config --file "$CONFIG" \
     -e F2FS_FS \
     -e F2FS_CHECK_FS \
@@ -71,6 +70,11 @@ scripts/config --file "$CONFIG" \
     -e BLK_DEV_LOOP \
     -e TMPFS \
     -e DEVTMPFS \
+    -e BLK_DEV_INITRD \
+    -e RD_GZIP \
+    -e SERIAL_8250 \
+    -e SERIAL_8250_CONSOLE \
+    -e BINFMT_SCRIPT \
     -e DEBUG_INFO_NONE \
     -d DEBUG_INFO_BTF \
     -d DEBUG_INFO_BTF_MODULES \
@@ -92,6 +96,8 @@ make O="$BUILD_DIR" olddefconfig
 for sym in CONFIG_F2FS_FS CONFIG_F2FS_CHECK_FS CONFIG_F2FS_FAULT_INJECTION \
            CONFIG_OVERLAY_FS CONFIG_BLK_DEV_LOOP CONFIG_TMPFS \
            CONFIG_DEVTMPFS CONFIG_F2FS_FS_XATTR CONFIG_F2FS_FS_POSIX_ACL \
+           CONFIG_BLK_DEV_INITRD CONFIG_RD_GZIP CONFIG_SERIAL_8250 \
+           CONFIG_SERIAL_8250_CONSOLE CONFIG_BINFMT_SCRIPT \
            CONFIG_DEBUG_INFO_NONE; do
     if ! grep -q "^${sym}=y$" "$CONFIG"; then
         echo "::error::$sym missing or not =y in $CONFIG after olddefconfig"

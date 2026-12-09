@@ -9,4 +9,14 @@
 /build/
 /vmlinux
 /initramfs.cpio.gz
+/initramfs/
 /f2fs-repro
+ci/repro/f2fs-repro
+/tmp-patch*
+/.config
+/bzImage
+
+# Secret tripwires (never commit credentials)
+.env
+*.key
+*.pem

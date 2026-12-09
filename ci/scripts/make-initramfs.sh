@@ -51,6 +51,19 @@ case "$_image_abs" in
 esac
 unset _image_abs _dir_abs
 
+# Reuse guard (audit2 m6): CI always uses a fresh staging dir, but a
+# reused local staging dir may still hold a previous pack's files and
+# `find .` below would pack them blindly. This runs host-side only on
+# a plain staging dir (never on a mounted guest fs). Warn loudly and
+# drop the known stale lib/modules subtree; other stale files may
+# still pack, which is what the warning is for.
+if [ -e "$INITRAMFS_DIR/bin/busybox" ] || [ -d "$INITRAMFS_DIR/lib/modules" ]; then
+    echo "::warning::staging dir $INITRAMFS_DIR reused (previous pack present: bin/busybox or lib/modules); stale files may be packed" >&2
+    if [ "$INITRAMFS_DIR" != "/" ] && [ -d "$INITRAMFS_DIR/lib/modules" ]; then
+        rm -rf "$INITRAMFS_DIR/lib/modules"
+    fi
+fi
+
 if [ -z "$BUSYBOX" ] || [ ! -x "$BUSYBOX" ]; then
     echo "::error::busybox not found; install busybox-static or set BUSYBOX" >&2
     exit 1

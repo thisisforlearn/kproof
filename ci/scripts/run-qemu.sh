@@ -58,9 +58,10 @@ if [ -n "$QEMU_EXTRA_D" ]; then
 fi
 
 qemu_args=(
-    # Pin the machine type explicitly (audit m3): a future QEMU default
-    # change (pc vs q35) must not silently alter the boot environment
-    # under a timing-sensitive repro.
+    # Pin the i440FX machine family explicitly: `pc` is QEMU's rolling
+    # alias for the newest i440FX machine, so the revision follows the
+    # runner's QEMU version -- the family is pinned (not pc vs q35),
+    # not an exact versioned pc-i440fx-<ver> (audit2 m4).
     -machine pc
     -m "$QEMU_MEM"
     -smp 2

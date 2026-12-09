@@ -1,11 +1,14 @@
 # LF enforcement for text files that must survive a Windows checkout
 # (autocrlf=true on the committer machine) and run/apply on Linux: a
 # CRLF patch breaks `git apply` context matching and a CRLF .sh
-# shebang breaks exec. Targeted list, not `* text=auto eol=lf`, so
-# future binary artifacts (images, cpio) are never line-ending
-# converted; the linux/ submodule has its own attributes anyway.
+# shebang breaks exec. Targeted list only (not `* text=auto eol=lf`):
+# only the extensions listed below are LF-enforced; unlisted files
+# are left to git/core.autocrlf defaults, so any new artifact type
+# must be classified explicitly here. The git-ignored linux/ clone
+# has its own attributes anyway.
 *.sh text eol=lf
 *.yml text eol=lf
 *.patch text eol=lf
 *.c text eol=lf
 *.md text eol=lf
+*.txt text eol=lf

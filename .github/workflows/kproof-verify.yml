@@ -10,11 +10,11 @@ name: kproof kernel verify
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
 #
-# Config note (honest scope): build-kernel.sh also enables
-# F2FS fault-injection and overlayfs as built-ins. The vendored C
-# reproducer does not textually mount overlayfs or pass a
-# fault_injection= option today; those built-ins are cheap insurance
-# against mount-option drift, not a claim that the repro uses them.
+# Config note (honest scope): build-kernel.sh enables F2FS fault
+# injection and overlayfs as built-ins. The reproducer arms f2fs fault
+# injection via mount options, so F2FS_FAULT_INJECTION must stay
+# built-in; overlayfs is not mounted by the reproducer and remains
+# cheap insurance only.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
@@ -85,7 +85,18 @@ jobs:
           # ERRORs. Step-local only: later steps start fresh in the
           # workspace, so the absolute patch glob keeps paths resolvable.
           cd "$LINUX_DIR"
-          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+          # Zero-patch guard (audit2 m5): without nullglob the loop would
+          # run once on the literal glob and perl would die rc=255 blaming
+          # checkpatch for a missing patch. This step only runs in the
+          # patched leg, so zero patches is a harness bug: fail loud.
+          shopt -s nullglob
+          patches=("$GITHUB_WORKSPACE"/patches/*.patch)
+          shopt -u nullglob
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "::error::no patches to check in $GITHUB_WORKSPACE/patches (patched leg with no patch is a harness bug)"
+            exit 1
+          fi
+          for p in "${patches[@]}"; do
             log="$RUNNER_TEMP/checkpatch-$(basename "$p" .patch).log"
             echo "== $p ==" >> "$RUNNER_TEMP/checkpatch.log"
             set +e
@@ -160,6 +171,9 @@ jobs:
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash
           fi
 
+      # m1: if-no-files-found:error is collective (upload-artifact
+      # semantics): it errors only when the total match count is zero;
+      # a missing subset only warns. The build/evaluate steps gate.
       - name: Upload required artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -126,5 +126,5 @@ Optional cleanups while touching it: replace the deprecated `pcim_iomap_regions(
   - `BUG: unable to handle page fault for address: 00000000000101f8`
   - `RIP: 0010:ioat_pci_probe+0x89/0xbc0 [ioatdma]`
   - `CR2: 00000000000101f8` == `0x1f0 + 0x10000 + 0x8` (port + PIO_OFFSET + IOAT_VER_OFFSET)
-- **patched** (same kernel + `patches/ioat-probe-fix.patch`): the bind attempt returns an error (probe rejects with `-ENODEV`), no oops, guest stays alive.
-- The fix patch is `git apply --check`-clean against this tree; the report email draft is `report/ioat-pci-probe-email.txt`.
+- **patched** (same kernel + `patches/archive/ioat-probe-fix.patch`): the bind attempt returns an error (probe rejects with `-ENODEV`), no oops, guest stays alive.
+- The fix patch is `git apply --check`-clean against this tree; the report email draft is `report/archive/ioat-pci-probe-email.txt`.
