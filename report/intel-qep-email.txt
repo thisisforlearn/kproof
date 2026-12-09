@@ -27,13 +27,15 @@ No Fixes tag: this driver never validated the BAR type, and
 no introducing commit is claimed. No syzbot report exists for
 this driver; this is a proactive fix for the same pattern.
 
-Testing: reproduced in QEMU by force-binding intel-qep via
-driver_override to an emulated PCI device with an I/O-port
-BAR 0: the unpatched kernel page-faults in intel_qep_init()
-(readl on the port cookie, CR2 = port + PIO_OFFSET); with
+Testing: reproduced in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/48394127917):
+force-binding intel-qep via driver_override to the piix3-ide
+function 0000:00:01.1 (I/O-port BAR 0 at port 0x1f0) page-faults
+in intel_qep_probe (readl on the port cookie;
+CR2=0x101f0 = 0x1f0 + PIO_OFFSET 0x10000 + QEPCON 0x00); with
 this patch the probe rejects the device with -ENODEV and no
-fault. Harness: https://github.com/thisisforlearn/kproof
-(checkpatch --strict: 0 errors; git apply --check clean).
+fault. checkpatch --strict: 0 errors; git apply --check clean.
+Harness: https://github.com/thisisforlearn/kproof
 
 Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
 ---

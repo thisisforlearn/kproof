@@ -58,6 +58,7 @@ All runs: https://github.com/thisisforlearn/kproof/actions/runs/<id>
 | 48365112526 | `07ba47a`, producer v3 + footer-only + checker v3 | **Fail** — all steps green except Evaluate on both legs (no BUG / no warn: producer inert, see Round-3 guest audit) |
 | 48378148174 | `62e0787`, producer v4 own-mount overlay | **Fail** — all steps green except Evaluate; guest died early (ash `: >` special-builtin exit, fixed in wave 5); baseline serial evidence in `findings/fix4-serial-forensics.md` |
 | 48382701675 | `a897710`, producer v5 | **Fail** — all steps green except Evaluate; harness mechanics complete (arming ×9 lines, overlay OK on tmpfs fallback, footer ×6, iterations rc=0, done) but root mkdirs still E2BIG and each iteration stop-checkpoints, so no BUG/warn. **Not green — do not cite as proof** |
+| 48394127917 | `ec207a9`, intel-qep BAR fix + harness pivot | **GREEN — both legs pass.** Baseline: `#PF` in `intel_qep_probe+0xaf`, `CR2=0x101f0` (= port 0x1f0 + PIO_OFFSET 0x10000 + QEPCON 0x0) on force-bind to piix3-ide `0000:00:01.1`; patched: probe rejects `-ENODEV`, no fault, checker PASS. First fully-green end-to-end proof in this repo |
 
 Rule (from `findings/audit2-docs.md` B1): link a run with its live
 status as soon as it exists; never present it as proof until both
