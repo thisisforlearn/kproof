@@ -28,7 +28,7 @@ Reproduced and verified in QEMU (GitHub Actions, kernel 7.4.0-rc6 at
 36727e33dc6a):
  - baseline: oops in ioat_pci_probe, CR2=0x101f8 for I/O BAR0 at port 0x1f0
  - with this patch: probe rejects the device (-ENODEV), no oops
-CI evidence: https://github.com/thisisforlearn/kernel-bug-hunt/actions/runs/48327644004
+CI evidence: https://github.com/thisisforlearn/kproof/actions/runs/48327644004
 
  drivers/dma/ioat/init.c | 11 +++++++++++
  1 file changed, 11 insertions(+)

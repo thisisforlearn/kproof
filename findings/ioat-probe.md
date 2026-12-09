@@ -121,7 +121,7 @@ Optional cleanups while touching it: replace the deprecated `pcim_iomap_regions(
 
 ## VERIFIED end-to-end (QEMU in GitHub Actions)
 
-- CI run (both matrix jobs PASSED): https://github.com/thisisforlearn/kernel-bug-hunt/actions/runs/48327644004
+- CI run (both matrix jobs PASSED): https://github.com/thisisforlearn/kproof/actions/runs/48327644004
 - **baseline** (unpatched 7.4.0-rc6 @ 36727e33dc6a, `-cpu max`, 2G RAM): the guest force-binds `ioatdma` to `0000:00:01.1` (I/O-port BAR0 at `0x1f0`), and the kernel oopses:
   - `BUG: unable to handle page fault for address: 00000000000101f8`
   - `RIP: 0010:ioat_pci_probe+0x89/0xbc0 [ioatdma]`
