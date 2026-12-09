@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Vaibhav (kproof)
 # Boot the built kernel + initramfs in QEMU and capture the serial console.
 #
 # Required environment:
@@ -9,8 +11,8 @@
 #   SERIAL_LOG      - serial console log (default: ./serial.log)
 #   QEMU_TIMEOUT    - host-side wall-clock limit in seconds (default: 600)
 #   QEMU            - qemu binary (default: qemu-system-x86_64)
-#   QEMU_PCI_DEVICE - emulated PCI device with an I/O-port BAR0
-#                     (default: ne2k_pci)
+#   QEMU_MEM        - guest RAM (default: 512M; low RAM helps provoke the
+#                     icache-shrinker eviction route)
 #   QEMU_DEBUG_LOG  - QEMU -d log file (default: qemu-debug.log)
 set -euo pipefail
 
@@ -20,7 +22,7 @@ set -euo pipefail
 SERIAL_LOG="${SERIAL_LOG:-serial.log}"
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-600}"
 QEMU="${QEMU:-qemu-system-x86_64}"
-QEMU_PCI_DEVICE="${QEMU_PCI_DEVICE:-ne2k_pci}"
+QEMU_MEM="${QEMU_MEM:-512M}"
 QEMU_DEBUG_LOG="${QEMU_DEBUG_LOG:-qemu-debug.log}"
 
 command -v "$QEMU" >/dev/null 2>&1 || { echo "::error::$QEMU not found" >&2; exit 127; }
@@ -29,13 +31,12 @@ command -v "$QEMU" >/dev/null 2>&1 || { echo "::error::$QEMU not found" >&2; exi
 [ -f "$INITRAMFS_IMAGE" ] || { echo "::error::$INITRAMFS_IMAGE not found" >&2; exit 1; }
 
 qemu_args=(
-    -m 2G
+    -m "$QEMU_MEM"
     -smp 2
     -cpu max
     -kernel "$KERNEL_IMAGE"
     -initrd "$INITRAMFS_IMAGE"
     -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 panic=-1 oops=panic loglevel=7"
-    -device "${QEMU_PCI_DEVICE},romfile="
     -nic none
     -nographic
     -no-reboot
@@ -47,9 +48,9 @@ echo "Running: $QEMU ${qemu_args[*]}"
 echo "Serial console -> $SERIAL_LOG"
 echo "QEMU debug log -> $QEMU_DEBUG_LOG"
 
-# -nographic multiplexes the serial console onto stdio.  The guest is
-# expected to power off (patched) or panic+reboot (baseline); -no-reboot makes
-# QEMU exit instead of rebooting.  timeout is the last-resort guard.
+# -nographic multiplexes the serial console onto stdio. The guest is
+# expected to power off (patched) or panic+reboot (baseline); -no-reboot
+# makes QEMU exit instead of rebooting. timeout is the last-resort guard.
 set +e
 timeout --signal=TERM --kill-after=20 "$QEMU_TIMEOUT" \
     "$QEMU" "${qemu_args[@]}" >"$SERIAL_LOG" 2>&1

@@ -1,14 +1,17 @@
-name: kernel-qemu
+name: kproof kernel verify
 
-# Boots a freshly built mainline kernel in QEMU with an emulated PCI device
-# that exposes an I/O-port BAR0, force-binds ioatdma to it, and checks the
-# serial console:
-#   baseline (no patch): must oops in ioat_pci_probe()
-#   patched  (patches/*.patch applied): must NOT oops, and the probe must
-#            reject the device
+# kproof: boots a freshly built mainline kernel in QEMU and runs the
+# vendored syzbot reproducer for "kernel BUG in f2fs_evict_inode"
+# (extid 5c81eb8c0a380fa578b5), then checks the serial console:
+#   baseline (no patch): must BUG at fs/f2fs/inode.c
+#   patched  (patches/*.patch applied): must warn ("inode is dirty")
+#            instead of BUGing, and the reproducer must complete
 #
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Vaibhav (kproof)
 
 on:
   workflow_dispatch:
@@ -51,6 +54,7 @@ jobs:
             echo "SERIAL_LOG=$RUNNER_TEMP/serial.log"
             echo "KERNEL_IMAGE=$RUNNER_TEMP/build/arch/x86/boot/bzImage"
             echo "QEMU_DEBUG_LOG=$RUNNER_TEMP/qemu-debug.log"
+            echo "REPRO_BINARY=$RUNNER_TEMP/f2fs-repro"
           } >> "$GITHUB_ENV"
 
       - name: Clone Linux
@@ -63,6 +67,28 @@ jobs:
           git -C "$LINUX_DIR" checkout --detach FETCH_HEAD
           git -C "$LINUX_DIR" log -1 --oneline
 
+      - name: Checkpatch (patched kernel only)
+        if: ${{ matrix.apply_patch }}
+        run: |
+          : > "$RUNNER_TEMP/checkpatch.log"
+          fail=0
+          for p in patches/*.patch; do
+            echo "== $p ==" >> "$RUNNER_TEMP/checkpatch.log"
+            perl "$LINUX_DIR/scripts/checkpatch.pl" --strict "$p" >> "$RUNNER_TEMP/checkpatch.log" 2>&1 || true
+            if grep -q '^ERROR' "$RUNNER_TEMP/checkpatch.log"; then
+              # Only fail on ERRORs from this patch file's section.
+              echo "::error::checkpatch reported ERRORs for $p (see artifact)"
+              fail=1
+            fi
+          done
+          cat "$RUNNER_TEMP/checkpatch.log"
+          exit "$fail"
+
+      - name: Compile guest reproducer
+        run: |
+          gcc -static -O2 -pthread -o "$REPRO_BINARY" ci/repro/f2fs-repro.c
+          file "$REPRO_BINARY"
+
       - name: Build kernel${{ matrix.apply_patch && ' with patch' || '' }}
         timeout-minutes: 120
         env:
@@ -72,7 +98,7 @@ jobs:
       - name: Build initramfs
         run: |
           BUSYBOX="$(dpkg -L busybox-static | grep -m1 '/busybox$')"
-          export BUSYBOX
+          export BUSYBOX REPRO_BINARY
           bash ci/scripts/make-initramfs.sh
 
       - name: Boot QEMU and capture serial console
@@ -91,7 +117,7 @@ jobs:
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash
           fi
 
-      - name: Upload serial log
+      - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -99,6 +125,7 @@ jobs:
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/qemu-debug.log
+            ${{ runner.temp }}/checkpatch.log
             ${{ runner.temp }}/build/arch/x86/boot/bzImage
             ${{ runner.temp }}/build/vmlinux
             ${{ runner.temp }}/initramfs.cpio.gz

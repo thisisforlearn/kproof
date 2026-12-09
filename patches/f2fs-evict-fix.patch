@@ -1,0 +1,47 @@
+f2fs: don't BUG on dirty inode at eviction time
+
+f2fs_post_evict_inode() asserts with f2fs_bug_on() that FI_DIRTY_INODE
+is clear when an inode is evicted. That state is reachable with a
+live (non-deleted) inode: if the writeback of the inode fails
+silently -- e.g. f2fs_update_inode_cache() returns -ENOENT for a
+truncated node block without stopping the checkpoint -- the VFS
+clears I_DIRTY on success while FI_DIRTY_INODE stays set, and since
+f2fs_inode_dirtied() short-circuits once the flag is set, the inode
+is never re-queued. The same state is reached when an inode is
+evicted by the icache shrinker before its writeback ever ran.
+
+With CONFIG_F2FS_CHECK_FS=y this becomes a kernel BUG during umount
+or memory-pressure inode pruning (syzbot: "kernel BUG in
+f2fs_evict_inode", still crashing on current master; with CHECK_FS=n
+the identical state is already tolerated as WARN + SBI_NEED_FSCK).
+
+The delete path in the same function already handles this state by
+warning, syncing the inode metadata list and setting SBI_NEED_FSCK.
+Do the same here instead of panicking: the inode is being destroyed
+and f2fs_inode_synced() below already cleans up the DIRTY_META list.
+
+Reported-by: syzbot+5c81eb8c0a380fa578b5@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=5c81eb8c0a380fa578b5
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ fs/f2fs/inode.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/fs/f2fs/inode.c b/fs/f2fs/inode.c
+index 9164a2b..5b28373 100644
+--- a/fs/f2fs/inode.c
++++ b/fs/f2fs/inode.c
+@@ -983,9 +983,10 @@ static void f2fs_post_evict_inode(struct inode *inode)
+ 	stat_sub_compr_blocks(inode,
+ 			atomic_read(&fi->i_compr_blocks));
+ 
+-	if (likely(!f2fs_cp_error(sbi) &&
+-				!is_sbi_flag_set(sbi, SBI_CP_DISABLED)))
+-		f2fs_bug_on(sbi, is_inode_flag_set(inode, FI_DIRTY_INODE));
++	if (is_inode_flag_set(inode, FI_DIRTY_INODE)) {
++		f2fs_warn(sbi, "%s: inode is dirty, ino=%llx", __func__, inode->i_ino);
++		set_sbi_flag(sbi, SBI_NEED_FSCK);
++	}
+ 
+ 	/*
+ 	 * anyway, it needs to remove the inode from sbi->inode_list[DIRTY_META]

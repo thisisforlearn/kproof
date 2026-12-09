@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build an x86_64 kernel (and modules) for the ioat QEMU reproducer.
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Vaibhav (kproof)
+# Build an x86_64 kernel for the f2fs evict_inode QEMU reproducer.
 #
 # Required environment:
 #   LINUX_DIR     - Linux source tree (already cloned at the ref under test)
@@ -42,11 +44,19 @@ mkdir -p "$BUILD_DIR"
 make O="$BUILD_DIR" defconfig
 
 CONFIG="$BUILD_DIR/.config"
-# Small, fast config: everything needed to boot an initramfs on QEMU and to
-# load ioatdma.  KASAN stays off (defconfig default) so the build is quick.
+# Built-in config so the guest needs no module loading for the test path:
+# f2fs with consistency checking (turns the bug into a BUG()), f2fs fault
+# injection (the reproducer's mount options use it), loop for the image,
+# overlayfs (the reproducer stacks it over the f2fs mount).
 scripts/config --file "$CONFIG" \
     -e MODULES \
-    -m INTEL_IOATDMA \
+    -e F2FS_FS \
+    -e F2FS_CHECK_FS \
+    -e F2FS_FAULT_INJECTION \
+    -e OVERLAY_FS \
+    -e BLK_DEV_LOOP \
+    -e TMPFS \
+    -e DEVTMPFS \
     -e DEBUG_INFO_NONE \
     -d DEBUG_INFO_BTF \
     -d DEBUG_INFO_BTF_MODULES \
@@ -58,7 +68,9 @@ scripts/config --file "$CONFIG" \
 make O="$BUILD_DIR" olddefconfig
 
 # The tweaks above must survive olddefconfig.
-for sym in CONFIG_MODULES CONFIG_INTEL_IOATDMA CONFIG_DEBUG_INFO_NONE; do
+for sym in CONFIG_MODULES CONFIG_F2FS_FS CONFIG_F2FS_CHECK_FS \
+           CONFIG_F2FS_FAULT_INJECTION CONFIG_OVERLAY_FS \
+           CONFIG_BLK_DEV_LOOP CONFIG_DEBUG_INFO_NONE; do
     if ! grep -q "^${sym}=[ym]$" "$CONFIG"; then
         echo "::error::$sym missing from $CONFIG after olddefconfig"
         exit 1
