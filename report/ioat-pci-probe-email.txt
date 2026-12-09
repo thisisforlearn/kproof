@@ -1,0 +1,57 @@
+To: Dave Jiang <dave.jiang@intel.com>
+Cc: Dan Williams <djbw@kernel.org>,
+    dmaengine@vger.kernel.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH] dmaengine: ioat: reject non-memory BAR0 in ioat_pci_probe()
+
+ioat registers are MMIO, but pcim_iomap_regions() accepts an I/O port BAR
+as well: pci_iomap() then returns an ioport cookie (port + PIO_OFFSET)
+which the raw readb()/writel() accessors dereference as a pointer.
+
+A user can bind the driver to any PCI device through driver_override;
+when BAR0 is an I/O port BAR, the first register access in probe faults:
+
+  BUG: unable to handle page fault for address: 00000000000101f8
+  RIP: 0010:ioat_pci_probe+0x89/0xbc0 [ioatdma]
+  CR2: 00000000000101f8
+
+(0x1f0 is the I/O port, 0x10000 the PIO offset, 0x8 IOAT_VER_OFFSET.)
+
+Reject a BAR0 that is not memory-mapped and large enough for the version
+register before mapping it.
+
+Reported-by: syzbot+79a6b3f7a8df01f58774@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=79a6b3f7a8df01f58774
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+Reproduced and verified in QEMU (GitHub Actions, kernel 7.4.0-rc6 at
+36727e33dc6a):
+ - baseline: oops in ioat_pci_probe, CR2=0x101f8 for I/O BAR0 at port 0x1f0
+ - with this patch: probe rejects the device (-ENODEV), no oops
+CI evidence: https://github.com/thisisforlearn/kernel-bug-hunt/actions/runs/48327644004
+
+ drivers/dma/ioat/init.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/dma/ioat/init.c b/drivers/dma/ioat/init.c
+index a57024c..9ec311d 100644
+--- a/drivers/dma/ioat/init.c
++++ b/drivers/dma/ioat/init.c
+@@ -1355,6 +1355,17 @@ static int ioat_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (err)
+ 		return err;
+ 
++	/*
++	 * ioat registers are MMIO.  pci_iomap() returns a tiny ioport cookie
++	 * for an I/O port BAR, which readb()/writel() cannot dereference, so
++	 * refuse anything that is not a memory BAR0 big enough for the
++	 * version register.
++	 */
++	if (!(pci_resource_flags(pdev, IOAT_MMIO_BAR) & IORESOURCE_MEM))
++		return -ENODEV;
++	if (pci_resource_len(pdev, IOAT_MMIO_BAR) < IOAT_VER_OFFSET + 1)
++		return -ENODEV;
++
+ 	err = pcim_iomap_regions(pdev, 1 << IOAT_MMIO_BAR, DRV_NAME);
+ 	if (err)
+ 		return err;

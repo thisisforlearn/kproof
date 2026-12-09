@@ -118,3 +118,13 @@ Optional cleanups while touching it: replace the deprecated `pcim_iomap_regions(
 - The first raw access, `readb(iomap[0] + 0x8)` at `init.c:1365`, faults at `0x1c008` for port `0xc000` - exactly the syzbot `CR2`/`RAX`.
 - The trigger is `driver_override` force-binding a non-ioat device; no BAR-type check exists anywhere in the driver.
 - Minimal fix: reject BAR0 unless `IORESOURCE_MEM` (and long enough) before mapping; no such patch exists in this snapshot.
+
+## VERIFIED end-to-end (QEMU in GitHub Actions)
+
+- CI run (both matrix jobs PASSED): https://github.com/thisisforlearn/kernel-bug-hunt/actions/runs/48327644004
+- **baseline** (unpatched 7.4.0-rc6 @ 36727e33dc6a, `-cpu max`, 2G RAM): the guest force-binds `ioatdma` to `0000:00:01.1` (I/O-port BAR0 at `0x1f0`), and the kernel oopses:
+  - `BUG: unable to handle page fault for address: 00000000000101f8`
+  - `RIP: 0010:ioat_pci_probe+0x89/0xbc0 [ioatdma]`
+  - `CR2: 00000000000101f8` == `0x1f0 + 0x10000 + 0x8` (port + PIO_OFFSET + IOAT_VER_OFFSET)
+- **patched** (same kernel + `patches/ioat-probe-fix.patch`): the bind attempt returns an error (probe rejects with `-ENODEV`), no oops, guest stays alive.
+- The fix patch is `git apply --check`-clean against this tree; the report email draft is `report/ioat-pci-probe-email.txt`.
