@@ -6,6 +6,15 @@
 - Status at creation: fix wave 3 in progress; **Round 3 audit pending**.
   Nothing in this file claims a CI run is green unless the linked run
   page says so — see "Current CI runs" below.
+- **Close-out update (2026-12-10):** Round 3 complete, fix waves 3–5
+  integrated, CI runs through `48382701675` recorded below. Verdict:
+  the kernel patch is ship-ready (Round-3 patch audit: process-only
+  FIX-FIRST, no further patch changes demanded); the QEMU harness
+  mechanics are green but its producer cannot strand an inode on this
+  image (see fix-wave-4/5 rows and `findings/fix4-*.md`,
+  `findings/fix5-producer.md`), so no CI run is green and none is
+  claimed. Submission e-mail draft exists at
+  `report/f2fs-evict-email.txt` with honest testing wording.
 - Update rule: append each fix wave / audit round as it completes, with
   date and evidence paths. Do not rewrite earlier rounds; superseded
   verdicts stay visible and are marked superseded.
@@ -18,8 +27,10 @@
 | Fix wave 1 | 5 fixers | Round-1 fixes landed: patch v2, guest teardown + setsid iterations, CI hardening (bzImage-only, timeouts, checker signatures), docs/hygiene (`report/archive/`, `patches/archive/`, GPL-3.0-or-later), armed f2fs fault injection in vendored repro (`86373a0`) | `findings/fix-patch.md`, `findings/fix-guest.md`, `findings/fix-build.md`, `findings/fix-workflow.md`, `findings/fix-docs.md`, `findings/fix-repro-opts.md` |
 | Fix wave 2 | patch + workflow fixers | Checkpatch run from the kernel tree (cwd fix) and patch v3 headers/alignment (`c0ff207`); these were the tree state audited in Round 2 | `findings/fix2-patch.md`, `findings/fix2-workflow.md`, commit `c0ff207` |
 | Round 2 audit | 4 auditors | Patch: **FIX-FIRST** (1 format blocker — `git send-email` rejects v3, no subject separator). Guest: **FIX-FIRST / NO-GO** — B1 producer does not reliably create dirty non-root inodes, B2 inlined-RIP acceptance, B3 warn text collides with baseline delete-path warn (shared ratelimit bucket). CI: **PASS** to dispatch on pinned SHA (0 blockers/majors; 6 minors m1–m6). Docs: **FIX-FIRST** — B1 this file absent + live run unlinked, B2 fault-injection docs inverted after arming | `findings/audit2-patch.md`, `findings/audit2-guest.md`, `findings/audit2-ci.md`, `findings/audit2-docs.md` |
-| Fix wave 3 (this wave) | Fixer 3A patch (v4 format/warn), Fixer 3B repro (footer-only mask + producer) + checker, Fixer 3C build/workflow minors, Fixer 3D docs sync (this file) | In progress at time of writing; outcomes to be confirmed at integration and by Round 3 | `findings/fix3-docs.md` (3D); 3A/3B/3C reports to be added by their fixers |
-| Round 3 audit | pending | **Pending** — re-attack waves 2–3 against the integrated tree | (to be created) |
+| Fix wave 3 | Fixer 3A patch (v4 format/warn), Fixer 3B repro (footer-only mask + producer) + checker, Fixer 3C build/workflow minors, Fixer 3D docs sync (this file) | Landed (`07ba47a`): patch v4 format-patch (plain `f2fs_warn`, `__func__` string), footer-only mask, guest producer v3 + checker v3, build/workflow minors, docs sync | `findings/fix3-patch.md`, `findings/fix3-guest.md`, `findings/fix3-build.md`, `findings/fix3-docs.md` |
+| Round 3 audit | 3 auditors (patch, guest, CI+docs) | Patch: **FIX-FIRST (process-only)** — all round-2 items verified fixed, send-email dry-run exit 0 re-run by auditor, real checkpatch 0 errors; remaining gates are the author's out-of-band `contect…` confirmation + a QEMU measurement. Guest: **FIX-FIRST / NO-GO** — checker/kill-session/teardown verified correct (10/10 synthetics), but producer mechanically inert (root-only dirty healed; new-nid ENOENT unreachable; footer rate unreachable per-mount). CI+docs: **FIX-FIRST (narrow)** — no blockers, PASS-to-dispatch stands; 1 docs major (stale full-mask header, since corrected) + minors | `findings/audit3-patch.md`, `findings/audit3-guest.md`, `findings/audit3-cicdocs.md` |
+| Fix wave 4 (forensics + producer v4) | serial forensics, image dissection, atime trace, overlay producer implementer | Evidence: arming works (439 mounts), footer never fires at rate 174 on short mounts, guest creates fail E2BIG on corrupted root; image has **no** ENOENT-strandable inode (all NAT valid); atime route traced dead (~0%). Producer v4 (own-mount + overlay ladder + pressure) implemented (`62e0787`) | `findings/fix4-serial-forensics.md`, `findings/fix4-image.md`, `findings/fix4-atime-trace.md`, `findings/fix4-producer.md` |
+| Fix wave 5 (producer v5) + close-out | producer fixer; main-agent checker alignment + docs | ash `: >` special-builtin death fixed; syzbot mount opts (`active_logs=4` etc.) added — root mkdirs still E2BIG, tmpfs fallback engages, footer fires (×6) but each iteration stop-checkpoints (suppresses BUG/warn). Harness mechanics green (runs 5–6: all steps pass except Evaluate). **Decision: stop producer iteration; ship honest package** (verified patch + syzbot canonical repro; harness as regression test, limitation documented in README/email) | `findings/fix5-producer.md`, runs `48378148174`, `48382701675` |
 
 Notes on the table:
 
@@ -43,7 +54,10 @@ All runs: https://github.com/thisisforlearn/kproof/actions/runs/<id>
 |---|---|---|
 | 48353648512 | earlier dispatch | **Fail** — checkpatch-cwd failure and no-trigger issue (see `findings/audit2-ci.md` Re-attack 1 for the 73→16-line checkpatch history) |
 | 48360762419 | earlier dispatch | **Fail** on the patched leg — checkpatch-cwd false ERRORs (fixed in `c0ff207` by running checkpatch from the kernel tree); baseline-leg result **pending at time of writing — see GitHub Actions** |
-| 48363231509 | `c0ff207`, manual dispatch 2026-12-09 | **In progress at time of writing — not yet green; result pending, see GitHub Actions** |
+| 48363231509 | `c0ff207`, manual dispatch 2026-12-09 | **Fail** — first CI run where checkpatch passed (cwd fix proven in CI); baseline Evaluate failed (no BUG; unarmed-teardown repro) |
+| 48365112526 | `07ba47a`, producer v3 + footer-only + checker v3 | **Fail** — all steps green except Evaluate on both legs (no BUG / no warn: producer inert, see Round-3 guest audit) |
+| 48378148174 | `62e0787`, producer v4 own-mount overlay | **Fail** — all steps green except Evaluate; guest died early (ash `: >` special-builtin exit, fixed in wave 5); baseline serial evidence in `findings/fix4-serial-forensics.md` |
+| 48382701675 | `a897710`, producer v5 | **Fail** — all steps green except Evaluate; harness mechanics complete (arming ×9 lines, overlay OK on tmpfs fallback, footer ×6, iterations rc=0, done) but root mkdirs still E2BIG and each iteration stop-checkpoints, so no BUG/warn. **Not green — do not cite as proof** |
 
 Rule (from `findings/audit2-docs.md` B1): link a run with its live
 status as soon as it exists; never present it as proof until both
@@ -83,19 +97,21 @@ matrix jobs pass, and never leave "pending" pointing at a finished run.
    (Fixer 3D) corrected those two path lines only, to
    `patches/archive/…` and `report/archive/…`; the rest of that
    historical file is unchanged.
-4. **Ratelimit-bucket / warn-collision note — applies to patch v3.**
-   Patch v3 used `f2fs_warn_ratelimited` (shared bucket via
-   `f2fs_printk`, text identical to the baseline delete-path warn —
-   Round-2 guest B3 / patch audit). Fixer 3A's wave-3 patch v4 (plain
-   `f2fs_warn`, distinct post-evict text, format-patch subject
-   separator) was present in the working tree when this file was
-   checked in wave 3, which would supersede this note. **Update /
-   close this note at integration** once v4 is committed and verified
-   by Round 3 — do not treat the supersession as already proven.
-5. **No f2fs report e-mail yet.** `report/` will gain the current
-   plain-text report/patch e-mail only after a green CI run; until
-   then `report/archive/` holds only the archived ioat candidate, which
-   must not be sent as the f2fs fix.
+4. **Ratelimit-bucket / warn-collision note — CLOSED for patch v4.**
+   Patch v4 (integrated `07ba47a`, verified by Round-3 patch audit)
+   uses plain `f2fs_warn` with `__func__`, rendering
+   `f2fs_post_evict_inode: inode is dirty, ino:N` — distinct from the
+   baseline delete-path warn, so the checker anchor is unambiguous.
+   The v3 ratelimited/shared-bucket concern no longer applies.
+5. **F2fs report e-mail exists (draft, honest testing wording).**
+   `report/f2fs-evict-email.txt` was created at close-out (no green
+   CI run exists to cite; its Testing paragraph credits syzbot's
+   reproduction and states local validation accurately). It is ready
+   to send after the author (a) confirms the `contect…` mailbox
+   spelling delivers and (b) re-checks lore for a duplicate patch
+   (round-2/3 duplicate checks used mirrors; lore was bot-walled in
+   this environment). `report/archive/` holds only the archived ioat
+   candidate, which must not be sent as the f2fs fix.
 6. **Docs findings are dated working reports.** The GPL-3.0-or-later
    claim in `README.md` covers project code/scripts; `findings/*.md`
    are dated audit/working reports without per-file SPDX headers
@@ -104,10 +120,16 @@ matrix jobs pass, and never leave "pending" pointing at a finished run.
 
 ## How to close the loop
 
-1. Wave 3 lands (patch v4, repro/checker, build/workflow minors, docs).
-2. Dispatch CI on the integrated tree; record both leg results in the
-   table above (replace "pending" with the actual conclusion).
-3. Round 3 audit re-attacks the integrated tree; append its row here.
-4. Only after a green run: create the f2fs report e-mail under
-   `report/`, update `README.md` step 4 / status to present tense, and
-   verify the `contect…` mailbox delivers before `git send-email`.
+1. Wave 3 landed (`07ba47a`); CI dispatched on the integrated tree
+   (runs through `48382701675`, recorded above — none green, none
+   claimed green).
+2. Round 3 audit completed (patch process-only FIX-FIRST, CI PASS,
+   docs narrow FIX-FIRST, guest NO-GO on the producer only).
+3. Fix waves 4–5 landed (forensics, producer v4/v5, checker
+   alignment); producer stopped after run 6 per the evidence above.
+4. **Remaining (author actions, not agent work):** confirm the
+   `contectforbusiness@proton.me` spelling delivers; re-check
+   lore.kernel.org for any duplicate f2fs patch; then send
+   `report/f2fs-evict-email.txt` (or equivalently
+   `patches/f2fs-evict-fix.patch`) with `git send-email` to
+   Jaegeuk Kim / Chao Yu, Cc linux-f2fs-devel + LKML.

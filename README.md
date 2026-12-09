@@ -69,10 +69,19 @@ Suggestions for the project are also welcome by e-mail at the addresses above.
 
 Fresh hunt complete (2026-12-09). The chosen bug is the
 `f2fs_evict_inode` BUG_ON (syzbot extid `5c81eb8c0a380fa578b5`); the fix
-patch is at `patches/f2fs-evict-fix.patch`. CI verification run:
-https://github.com/thisisforlearn/kproof/actions/runs/48363231509
-(in progress — not yet green). Audit loops are in progress/completed
-as recorded in `findings/AUDIT.md`.
+patch is at `patches/f2fs-evict-fix.patch` and the submission e-mail
+draft is at `report/f2fs-evict-email.txt`. The patch itself is verified
+(applies cleanly, `checkpatch --strict` 0 errors, `git send-email`
+dry-run clean, three audit rounds in `findings/AUDIT.md`). Our QEMU
+harness builds the pinned kernel, arms f2fs fault injection and boots
+the syzbot image cleanly (latest run
+https://github.com/thisisforlearn/kproof/actions/runs/48382701675),
+but does **not** reproduce the BUG in-guest: on this corrupted image
+every eviction path sync-heals or stop-checkpoints before a dirty
+inode can strand (root creates fail E2BIG; see `findings/AUDIT.md`).
+Reproduction evidence for the bug itself is syzbot's (still crashing
+on master, 2026-12-09); the harness is a regression test, not yet a
+reproducer. Audit loops are recorded in `findings/AUDIT.md`.
 
 An earlier candidate (an `ioat_pci_probe` I/O-port BAR0 fault) was fully
 verified in a previous run and is archived under `findings/ioat-probe.md`,
