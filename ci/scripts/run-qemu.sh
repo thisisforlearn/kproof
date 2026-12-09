@@ -31,6 +31,7 @@ command -v "$QEMU" >/dev/null 2>&1 || { echo "::error::$QEMU not found" >&2; exi
 qemu_args=(
     -m 2G
     -smp 2
+    -cpu max
     -kernel "$KERNEL_IMAGE"
     -initrd "$INITRAMFS_IMAGE"
     -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 panic=-1 oops=panic loglevel=7"
@@ -38,7 +39,7 @@ qemu_args=(
     -nic none
     -nographic
     -no-reboot
-    -d int,guest_errors
+    -d int,guest_errors,in_asm
     -D "$QEMU_DEBUG_LOG"
 )
 
