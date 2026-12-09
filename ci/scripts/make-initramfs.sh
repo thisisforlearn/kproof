@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 # Pack a minimal busybox initramfs plus the guest reproducer driver
-# (v4 own-mount producer; no syz C binary is used any more) and the
-# embedded f2fs image (ci/repro/f2fs-image.gz -> /f2fs-image.gz).
+# (repro-intel-qep.sh -> /repro-intel-qep.sh).
 # No kernel modules are packed: the build installs no
-# modules into the staging tree and every filesystem/device on the
-# repro path is built into the kernel (see build-kernel.sh).
+# modules into the staging tree and every device on the
+# repro path is built into the kernel (see build-kernel.sh; intel-qep
+# is built-in =y, so there is no module to pack or load).
 #
 # Required environment:
 #   INITRAMFS_DIR   - staging directory for the initramfs contents
@@ -15,20 +15,12 @@
 #   INITRAMFS_IMAGE - output image (default: <INITRAMFS_DIR>.cpio.gz)
 #   BUSYBOX         - static busybox binary (default: first busybox in PATH)
 #   REPRO_SCRIPT    - guest reproducer driver
-#                     (default: repro-f2fs.sh next to this file)
-#   REPRO_BINARY    - legacy compiled guest reproducer binary, copied to
-#                     /f2fs-repro if set (default: none). The v4 driver
-#                     does not invoke it; kept only for manual debugging.
-#   F2FS_IMAGE_GZ   - gzipped embedded f2fs image, copied to
-#                     /f2fs-image.gz (default: ../repro/f2fs-image.gz
-#                     relative to this script; missing = hard error)
+#                     (default: repro-intel-qep.sh next to this file)
 set -euo pipefail
 
 : "${INITRAMFS_DIR:?INITRAMFS_DIR must be set}"
 INITRAMFS_IMAGE="${INITRAMFS_IMAGE:-${INITRAMFS_DIR%/}.cpio.gz}"
-REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-f2fs.sh}"
-REPRO_BINARY="${REPRO_BINARY:-}"
-F2FS_IMAGE_GZ="${F2FS_IMAGE_GZ:-$(cd "$(dirname "$0")/../repro" && pwd)/f2fs-image.gz}"
+REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-intel-qep.sh}"
 BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
 
 # Fail if the output image resolves inside the staging directory: the
@@ -79,15 +71,6 @@ if [ ! -f "$REPRO_SCRIPT" ]; then
     echo "::error::$REPRO_SCRIPT not found" >&2
     exit 1
 fi
-if [ -n "$REPRO_BINARY" ] && [ ! -x "$REPRO_BINARY" ]; then
-    echo "::error::REPRO_BINARY $REPRO_BINARY not executable" >&2
-    exit 1
-fi
-if [ ! -f "$F2FS_IMAGE_GZ" ]; then
-    echo "::error::F2FS_IMAGE_GZ $F2FS_IMAGE_GZ not found (expected ci/repro/f2fs-image.gz)" >&2
-    exit 1
-fi
-
 # A dynamically linked busybox cannot run in the guest: the initramfs only
 # carries busybox itself.
 if command -v ldd >/dev/null 2>&1 && ldd "$BUSYBOX" 2>/dev/null | grep '=>' >/dev/null; then
@@ -102,25 +85,15 @@ chmod 0755 "$INITRAMFS_DIR/bin/busybox"
 
 # Verify the critical applets the guest actually uses exist in this
 # busybox; a blind symlink to a missing applet only fails inside the
-# guest (audit M6). Alignment, checked against the current
-# repro-f2fs.sh (v4 own-mount producer) + /init wrapper -- grep the
-# driver for every external command (mount/umount/mkdir/rmdir/cp/rm/
-# gunzip/losetup/chmod/stat/touch/cat/dd/timeout/grep/awk/sed/ls/sync/
-# sleep/poweroff; setsid is preflight-checked only in v4):
-#   timeout - caps the pressure dd in v4 (no workers to orphan now,
-#     so the old v3 timeout ban no longer applies).
-#   grep - /proc/filesystems checks;  awk - /proc/mounts parsing
-#     (leaked-mount survivor check in teardown); sed retained in the
-#     required set from v3 though v4 does not invoke it
-#   mkdir/rm - /tmp probe;  sync/umount - teardown eviction steps
-#   ps/ls/cat/dd/env - prescribed critical set (audit M7 survivor
-#     scan alternate + guest tooling); retained as required even
-#     though the current driver scans /proc directly and does not
-#     invoke them -- stricter than current usage, all shipped by
-#     Ubuntu busybox-static.
-# seq is deliberately absent: repro-f2fs.sh uses shell arithmetic
-# (i=$((i + 1))), not seq.
-required_applets="sh mount sleep poweroff kill dd env setsid ps ls cat grep printf mkdir rm awk sed sync umount gunzip losetup cp chmod stat timeout touch rmdir"
+# guest (audit M6). The required set below is exactly the set of
+# external commands repro-intel-qep.sh + the /init wrapper invoke
+# (grep the driver): mount (pseudo-fs), sleep (watchdog + settle),
+# poweroff (watchdog/exit), ls (preflight failure listings), printf
+# (marker logging; also a shell builtin), basename + readlink
+# (current-driver name for the unbind log), setsid (bind child
+# session), sh (the bind child shell itself). No f2fs/overlay tools
+# (gunzip/losetup/cp/mkdir/...) are used by the intel-qep guest.
+required_applets="sh mount sleep poweroff ls printf basename readlink setsid"
 if ! applet_list="$("$BUSYBOX" --list 2>/dev/null)"; then
     applet_list="$("$BUSYBOX" --list-full 2>/dev/null)" || {
         echo "::error::could not list applets from $BUSYBOX (--list and --list-full both failed)" >&2
@@ -141,10 +114,9 @@ if [ -n "$missing_applets" ]; then
 fi
 unset applet_list applet_names
 
-# Symlink list: the critical set above plus the previous extras.
-# setsid/ps added for the B2 process-group pattern, sync/rm for the
-# current driver's teardown//tmp-probe calls; timeout retained as an
-# extra only (see note above).
+# Symlink list: the required set above plus harmless extras for
+# manual guest debugging (a superset is fine; only the required set
+# is asserted against the busybox applet list).
 for applet in \
     sh mount umount mkdir mknod cat grep sed sleep poweroff reboot halt \
     modprobe insmod rmmod lsmod dmesg ls printf cut head tail sort uniq wc \
@@ -155,20 +127,8 @@ do
     ln -sf busybox "$INITRAMFS_DIR/bin/$applet"
 done
 
-cp "$REPRO_SCRIPT" "$INITRAMFS_DIR/repro-f2fs.sh"
-chmod 0755 "$INITRAMFS_DIR/repro-f2fs.sh"
-
-cp "$F2FS_IMAGE_GZ" "$INITRAMFS_DIR/f2fs-image.gz"
-chmod 0644 "$INITRAMFS_DIR/f2fs-image.gz"
-echo "Packed embedded f2fs image $F2FS_IMAGE_GZ -> /f2fs-image.gz"
-
-# Legacy only: the v4 driver never invokes /f2fs-repro. Packed unused
-# when REPRO_BINARY is set (manual debugging), otherwise omitted.
-if [ -n "$REPRO_BINARY" ]; then
-    cp "$REPRO_BINARY" "$INITRAMFS_DIR/f2fs-repro"
-    chmod 0755 "$INITRAMFS_DIR/f2fs-repro"
-    echo "::notice::REPRO_BINARY packed to /f2fs-repro (unused by the v4 driver)" >&2
-fi
+cp "$REPRO_SCRIPT" "$INITRAMFS_DIR/repro-intel-qep.sh"
+chmod 0755 "$INITRAMFS_DIR/repro-intel-qep.sh"
 
 cat > "$INITRAMFS_DIR/init" <<'EOF'
 #!/bin/sh
@@ -179,8 +139,8 @@ export PATH=/bin
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/sh /repro-f2fs.sh
-echo "F2FS-REPRO: init wrapper: reproducer returned, powering off"
+/bin/sh /repro-intel-qep.sh
+echo "INTEL-QEP-REPRO: init wrapper: reproducer returned, powering off"
 poweroff -f
 EOF
 chmod 0755 "$INITRAMFS_DIR/init"

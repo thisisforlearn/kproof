@@ -1,21 +1,24 @@
 name: kproof kernel verify
 
 # kproof: boots a freshly built mainline kernel in QEMU and runs the
-# v4 own-mount guest producer (busybox shell recreating the syzbot
-# CrashLog sequence for "kernel BUG in f2fs_evict_inode", extid
-# 5c81eb8c0a380fa578b5; no syz C binary is compiled any more), then
-# checks the serial console:
-#   baseline (no patch): must BUG at fs/f2fs/inode.c
-#   patched  (patches/*.patch applied): must warn ("inode is dirty")
-#            instead of BUGing, and the reproducer must complete
+# intel-qep guest reproducer (busybox shell force-binding the built-in
+# intel-qep driver via driver_override to a QEMU PCI device whose BAR0
+# is an I/O port -- ne2k_pci -- for the "raw readl on a pcim_iomap
+# I/O-port cookie" bug, findings2/pci-bar-pattern.md §1), then checks
+# the serial console:
+#   baseline (no patch): must page-fault in intel_qep_readl/init/probe
+#            with CR2 == BAR0 port + 0x10000 + QEPCON offset 0x00
+#   patched  (patches/*.patch applied): the probe must reject the
+#            non-MEM BAR before iomapping (bind rc != 0), no oops, and
+#            the reproducer must complete
 #
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
 #
-# Config note (honest scope): build-kernel.sh enables F2FS fault
-# injection and overlayfs as built-ins. The guest producer arms f2fs
-# fault injection via mount options and mounts overlayfs, so
-# F2FS_FAULT_INJECTION and OVERLAY_FS must stay built-in.
+# Config note (honest scope): build-kernel.sh enables INTEL_QEP (and
+# its parent COUNTER) as built-ins (=y, never =m). The guest loads no
+# modules, so the driver must be registered at boot for the
+# driver_override bind to work; CONFIG_INTEL_QEP=y is load-bearing.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)

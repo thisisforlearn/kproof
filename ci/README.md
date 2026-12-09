@@ -3,68 +3,50 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 Copyright (C) 2026 Vaibhav (kproof)
 
-End-to-end proof for the f2fs bug "kernel BUG in f2fs_evict_inode"
-(syzbot extid `5c81eb8c0a380fa578b5`): GitHub Actions builds a pinned
-mainline kernel, boots it in QEMU with a busybox initramfs, runs the
-vendored-plus-locally-modified syzbot C reproducer, and checks the
-serial console.
+End-to-end proof for the intel-qep I/O-port BAR0 bug
+(`findings2/pci-bar-pattern.md` §1): `intel_qep_probe()` maps BAR 0 with
+`pcim_iomap_region()` and immediately dereferences the cookie with a raw
+`readl()` of `INTEL_QEPCON` (offset `0x00`) in `intel_qep_init()`, with no
+check that the BAR is `IORESOURCE_MEM`. Force-binding the driver via
+`driver_override` to a PCI device whose BAR 0 is an I/O port makes
+`pci_iomap()` return a tiny port cookie, and the raw `readl()` faults.
+GitHub Actions builds a pinned mainline kernel, boots it in QEMU with a
+busybox initramfs, runs the guest driver, and checks the serial console.
 
 - **baseline** job (kernel as-is): must hit
-  `kernel BUG at fs/f2fs/inode.c:<n>` (any line *except* `:877` — a lone
-  `inode.c:877` BUG in `f2fs_pre_evict_inode` is the wrong assertion and
-  is rejected) co-located with an eviction frame within the following
-  30 lines: either `f2fs_post_evict_inode+0x…` or an inlined form
-  (`f2fs_post_evict_inode … [inline]`, or a `RIP:` line naming
-  `f2fs_post_evict_inode`) — inlined-RIP acceptance. The
-  fault-injection arming line printed at mount must also appear
-  (checker requires `build fault injection rate: 174`; mask value
-  lives in `ci/repro/f2fs-repro.c`), proving the footer-only fault
-  mask was actually armed. Job fails if the BUG, the eviction frame,
-  or the arming line is absent.
+  `BUG: unable to handle page fault for address:` with a co-located
+  `RIP: 0010:intel_qep_(readl|init|probe)` line within the following
+  30 lines, **and** the oops `CR2` must equal the `expected_cr2` the guest
+  printed in its target marker — `BAR0 port + 0x10000 + 0x00` (PIO offset
+  `0x10000` from `__pci_ioport_map`, plus the `INTEL_QEPCON` offset
+  `0x00`). The CR2 equality ties the fault to this device and this
+  accessor; a BUG header or an intel_qep RIP alone does not pass.
 - **patched** job (every top-level `patches/*.patch` applied first,
-  checkpatch `--strict` must report no `ERROR`s): must *not* BUG or
-  panic, must print the patch's distinct post-evict warn
-  (`f2fs_post_evict_inode: inode is dirty, ino:`, distinct from the
-  baseline delete-path `f2fs_evict_inode:` warn) at least once —
-  proving the dirty-inode eviction path was really exercised — must
-  log at least 2 `finished rc=137`
-  iteration lines (expected timeout kill, 128+SIGKILL), and the guest
-  reproducer must run to completion (`F2FS-REPRO: done`). Job fails on
-  any of those missing.
+  checkpatch `--strict` must report no `ERROR`s): must *not* page-fault,
+  oops, or panic; the guest must have selected the I/O-BAR device
+  (`INTEL-QEP-REPRO: target=…` marker), the bind must have been rejected
+  by the patched probe (`bind attempt returned rc=<non-zero>` — the fix
+  returns `-ENODEV` before iomapping a non-MEM BAR), and the guest
+  reproducer must run to completion (`INTEL-QEP-REPRO: done`). A silent
+  skip (no target selected, bind never attempted/completed) fails.
 
-Fault-injection / overlayfs note: fault injection **is armed** by the
-repro — the vendored-plus-locally-modified `ci/repro/f2fs-repro.c`
-appends a footer-only fault mask to its f2fs mount options (mask value
-lives in the repro source; see `ci/repro/f2fs-repro.c`), and
-`F2FS_FAULT_INJECTION=y` is load-bearing: without it the mount merely
-logs "options not supported" and injects nothing, silently un-arming
-the route. Overlayfs is the opposite: the repro still contains no
-overlayfs mount, so `OVERLAY_FS=y` remains built-in only as cheap
-insurance and is not exercised by this repro.
-
-Guest teardown: between bounded iterations the guest driver kills
-the reproducer's whole process group/survivors, then tears down
-(sync, `drop_caches`, and `umount` of leaked mounts) to force
-eviction of dirty inodes, rather than relying on idle shrinker
-timing or on eviction happening only at shutdown.
-
-Guest producer (wave 3): the guest driver additionally dirties
-non-root inodes and prunes (shrinker/`drop_caches`) *before* sync, so
-dirty inodes are eviction candidates while still dirty rather than
-being written back clean first. Whether this reliably produces the
-baseline BUG / patched warn is to be proven by a green run; it is not
-yet proven by this text.
+This harness is adapted from the proven ioat proof for the identical BAR
+pattern (git history: `ci/scripts/repro-ioat.sh` at `58ddda9`,
+`ci/scripts/check-log.sh` at `21cad7f`), which produced a green
+baseline-oops/patched-clean pair. The adaptations for intel-qep are:
+built-in driver instead of a loadable module, `QEPCON` offset `0x00`
+instead of ioat's `0x8` in the CR2 arithmetic, and a 30-line co-location
+window for the BUG header + RIP instead of independent greps.
 
 ## Pieces
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: clone pinned kernel → checkpatch (patched only) → compile repro → build kernel → initramfs → QEMU → evaluate → upload logs |
-| `ci/repro/f2fs-repro.c` | vendored-plus-locally-modified syzbot C reproducer (crafted f2fs image embedded; forks 6 workers onto `/dev/loop0..5`, mounts f2fs directly on the loop device with a footer-only fault mask appended locally — see `ci/repro/f2fs-repro.c` — and no overlayfs mount) |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): `F2FS_FS`, `F2FS_CHECK_FS`, `F2FS_FAULT_INJECTION` (load-bearing: arms the repro's fault mask), `F2FS_FS_XATTR`, `F2FS_FS_POSIX_ACL`, `DEBUG_INFO_NONE`, `BLK_DEV_LOOP` with `BLK_DEV_LOOP_MIN_COUNT=8`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `TMPFS`, `DEVTMPFS` (`OVERLAY_FS` also built-in as cheap insurance only); builds `bzImage` only (no `modules_install`); applies `patches/*.patch` when `APPLY_PATCH=true` |
-| `ci/scripts/repro-f2fs.sh` | guest driver `/init` runs: mounts pseudo-fs, sets `panic_on_oops=1`, runs `/f2fs-repro` in bounded iterations (expected `rc=137` each), kills process-group survivors between iterations, teardown (`drop_caches`/`umount`) to force eviction, watchdog poweroff |
-| `ci/scripts/make-initramfs.sh` | packs busybox + repro binary/script into `initramfs.cpio.gz` (no kernel modules; the guest test path is built-in) |
-| `ci/scripts/run-qemu.sh` | QEMU: `-cpu max`, 512M RAM (low RAM helps provoke the shrinker-eviction route), `-nic none`, serial → log, `-d int,guest_errors` debug log |
+| `.github/workflows/kproof-verify.yml` | orchestration: clone pinned kernel → checkpatch (patched only) → build kernel → initramfs → QEMU → evaluate → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): `INTEL_QEP` (the driver under test; must be `=y`, never `=m` — the guest loads no modules), `COUNTER` (its Kconfig parent: `INTEL_QEP` sits inside `if COUNTER` in `drivers/counter/Kconfig`, so `COUNTER=y` is required for `INTEL_QEP=y` to survive), `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `patches/*.patch` when `APPLY_PATCH=true` |
+| `ci/scripts/repro-intel-qep.sh` | guest driver `/init` runs: mounts pseudo-fs, sets `panic_on_oops=1`, preflights the registered built-in driver and `setsid`, finds the first PCI device with an IORESOURCE_IO BAR0 (`start != 0`), logs the target + expected CR2, unbinds its current driver, sets `driver_override=intel-qep`, binds from a child shell (`setsid /bin/sh -c …`, so an oops cannot take PID 1 down), logs the bind rc, prints `done` and powers off; 180 s watchdog poweroff |
+| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver into `initramfs.cpio.gz` (no kernel modules; intel-qep is built into the kernel) and asserts the busybox applets the guest actually uses (`sh mount sleep poweroff ls printf basename readlink setsid`) exist |
+| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=` (PCI device with an I/O-port BAR0; override with `QEMU_PCI_DEVICE`), `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`) |
 | `ci/scripts/check-log.sh` | the pass/fail signatures described above |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
@@ -77,10 +59,10 @@ is dominated by the kernel build and QEMU boot under emulation and
 varies with runner load, so no fixed duration is promised. The
 bounds that cap a run are: workflow job timeout 150 min, kernel-build
 step timeout 120 min, QEMU host timeout 900 s in the workflow
-(`QEMU_TIMEOUT` env) / 600 s script default, and guest watchdog
-240 s. Artifacts per job: required — `serial.log`, `bzImage`,
-`initramfs.cpio.gz`, `.config`; best-effort debug — `qemu-debug.log`,
-`vmlinux`, `checkpatch.log` (patched only).
+(`QEMU_TIMEOUT` env) / 600 s script default, and the guest watchdog
+180 s (`INTEL_QEP_WATCHDOG_SECS`). Artifacts per job: required —
+`serial.log`, `bzImage`, `initramfs.cpio.gz`, `.config`; best-effort
+debug — `qemu-debug.log`, `vmlinux`, `checkpatch.log` (patched only).
 
 ## Run it locally (Linux host)
 
@@ -88,12 +70,9 @@ step timeout 120 min, QEMU host timeout 900 s in the workflow
 # from a Linux checkout of this repo, with qemu-system-x86 + busybox-static:
 export LINUX_DIR=$PWD/linux BUILD_DIR=$PWD/build INITRAMFS_DIR=$PWD/initramfs
 export SERIAL_LOG=$PWD/serial.log KERNEL_IMAGE=$BUILD_DIR/arch/x86/boot/bzImage
-export INITRAMFS_IMAGE=$PWD/initramfs.cpio.gz REPRO_BINARY=$PWD/f2fs-repro
-# compile the vendored guest reproducer first (required: REPRO_BINARY
-# must exist and be executable before make-initramfs.sh packs it):
-gcc -static -O2 -pthread -o "$REPRO_BINARY" ci/repro/f2fs-repro.c
+export INITRAMFS_IMAGE=$PWD/initramfs.cpio.gz
 # bzImage only — build-kernel.sh does no modules_install; the guest
-# test path (f2fs/loop/tmpfs/devtmpfs) is built into the kernel:
+# test path (intel-qep built-in) needs no modules:
 APPLY_PATCH=false bash ci/scripts/build-kernel.sh
 bash ci/scripts/make-initramfs.sh
 bash ci/scripts/run-qemu.sh || true
@@ -103,49 +82,30 @@ bash ci/scripts/check-log.sh serial.log expect-crash   # baseline
 
 Notes:
 
-- The guest busybox must provide `setsid`: the guest driver launches
-  `/f2fs-repro` in its own session/process group so it can kill the
-  whole group (and prove no survivors remain) between iterations.
-  `make-initramfs.sh` asserts the required applets are present.
-  The busybox `timeout` applet is **not required** (it may be symlinked
-  as a harmless extra): bounded iterations use the `setsid` +
-  group-kill (`kill`) pattern, not `timeout`.
+- The guest busybox must provide `setsid`: the driver runs the bind in
+  the child's own session (`setsid /bin/sh -c …`) so a faulting write
+  cannot kill PID 1. `make-initramfs.sh` asserts the required applets.
 - `QEMU_TIMEOUT` defaults to 600 s in `run-qemu.sh`; set
   `QEMU_TIMEOUT=900` locally to match the workflow bound.
 
 ## Assumptions to validate on first CI run
 
-Superseded by the current design; validate these on the first runs:
-
-1. syzbot's C repro compiles static with plain
-   `gcc -static -O2 -pthread` on ubuntu-latest and its embedded image
-   reproduces the BUG on the pinned kernel (it is the vendored
-   2026-08-07 crash repro plus a local modification arming fault
-   injection — not verbatim; syzbot crashes recur on master through
-   2026-12-09).
-2. Built-in `loop` provides `/dev/loop0..5` via devtmpfs
-   (`BLK_DEV_LOOP_MIN_COUNT=8`, exactly as asserted by the build
-   script), the guest busybox provides `setsid`/`kill` for bounded,
-   group-killed iterations (`timeout` applet NOT required — the
-   driver uses the `setsid` pattern), and the guest rootfs
-   (initramfs) is writable for the repro's temp dirs.
-3. `CONFIG_F2FS_CHECK_FS=y` is what turns the state into a BUG
-   (with `=n` the baseline would only warn — the build script asserts
-   the boot/test-path symbols survived `olddefconfig` as built-in
-   `=y`, including `F2FS_FS_XATTR`, `F2FS_FS_POSIX_ACL`,
-   `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`,
-   `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `TMPFS`/`DEVTMPFS`).
-4. The dirty-inode eviction fires within the bounded iterations at
-   512M RAM, aided by the guest producer (dirtying non-root inodes,
-   prune-before-sync) and guest teardown (`drop_caches`/`umount`)
-   between iterations forcing eviction; the patched job requires
-   the distinct post-evict warn, at least 2 `finished rc=137` lines,
-   and the `done` marker, so a silent pass cannot occur. Producer
-   effectiveness is to be proven by a green run.
-5. `panic=-1` + `oops=panic` + QEMU `-no-reboot` ends the baseline
-   guest right after the BUG; the guest watchdog (240 s) and the
-   host QEMU timeout (900 s workflow / 600 s script default) bound
-   every path. `F2FS_FAULT_INJECTION=y` is load-bearing (the repro
-   arms its footer-only fault mask at mount); `OVERLAY_FS=y` alone
-   stays built-in as cheap insurance only — the repro mounts f2fs
-   directly and mounts no overlayfs.
+1. QEMU's `ne2k_pci` exposes BAR0 as an I/O port with a non-zero start
+   (`IORESOURCE_IO`, `start != 0`) — the guest scans
+   `/sys/bus/pci/devices/*/resource` for exactly that and fails loud if
+   none is found. (Alternatives with an IO BAR0: `rtl8139`, `piix3-ide`.)
+2. `CONFIG_INTEL_QEP=y` (built-in) registers
+   `/sys/bus/pci/drivers/intel-qep` at boot. The guest preflight checks
+   for that directory; a module build (`=m`) would fail there loudly,
+   which is why `build-kernel.sh` asserts the exact `=y`.
+3. On the baseline, `intel_qep_probe()` reaches `intel_qep_init()`'s
+   first `readl(regs + 0x00)` after `pcim_iomap_region(pci, 0, …)` with
+   no earlier fault or `-ENODEV` on the foreign device, and faults at
+   CR2 = port + `0x10000` + `0x00`. The patched leg additionally
+   requires the bind write to return non-zero (probe rejected the BAR):
+   if a future kernel returned 0 for a rejected probe, the clean
+   signature would need revisiting.
+4. `panic=-1` + `oops=panic` + guest `panic_on_oops=1` + QEMU
+   `-no-reboot` end the baseline guest right after the fault; the guest
+   watchdog (180 s) and the host QEMU timeout (900 s workflow / 600 s
+   script default) bound every other path.

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Boot the built kernel + initramfs in QEMU and capture the serial console.
+# Boot the built kernel + initramfs in QEMU and capture the serial
+# console. QEMU supplies an emulated PCI device with an I/O-port BAR0
+# (ne2k_pci by default; its BAR0 is an IORESOURCE_IO BAR) -- that is
+# the device the guest force-binds intel-qep to.
 #
 # Required environment:
 #   KERNEL_IMAGE    - path to arch/x86/boot/bzImage
@@ -15,8 +18,10 @@
 #                     the workflow overrides this to 900 for the patched
 #                     leg under TCG -- audit M5)
 #   QEMU            - qemu binary (default: qemu-system-x86_64)
-#   QEMU_MEM        - guest RAM (default: 512M; low RAM helps provoke the
-#                     icache-shrinker eviction route)
+#   QEMU_MEM        - guest RAM (default: 512M)
+#   QEMU_PCI_DEVICE - emulated PCI device with an I/O-port BAR0
+#                     (default: ne2k_pci; alternatives with an IO BAR0:
+#                     rtl8139, piix3-ide)
 #   QEMU_DEBUG_LOG  - QEMU -d log file (default: qemu-debug.log)
 #   QEMU_EXTRA_D    - extra comma-separated QEMU -d flags appended to the
 #                     default `int,guest_errors` (default: empty). Opt-in
@@ -33,6 +38,7 @@ SERIAL_LOG="${SERIAL_LOG:-serial.log}"
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-600}"
 QEMU="${QEMU:-qemu-system-x86_64}"
 QEMU_MEM="${QEMU_MEM:-512M}"
+QEMU_PCI_DEVICE="${QEMU_PCI_DEVICE:-ne2k_pci}"
 QEMU_DEBUG_LOG="${QEMU_DEBUG_LOG:-qemu-debug.log}"
 QEMU_EXTRA_D="${QEMU_EXTRA_D:-}"
 
@@ -69,6 +75,11 @@ qemu_args=(
     -kernel "$KERNEL_IMAGE"
     -initrd "$INITRAMFS_IMAGE"
     -append "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 panic=-1 oops=panic loglevel=7"
+    # PCI device with an I/O-port BAR0 (IORESOURCE_IO, start != 0): the
+    # guest force-binds intel-qep to it. romfile= disables the option
+    # ROM (ioat-era proven args). -nic none stays so no default NIC is
+    # added on top of this device.
+    -device "${QEMU_PCI_DEVICE},romfile="
     -nic none
     -nographic
     -no-reboot

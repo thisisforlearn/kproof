@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Build an x86_64 kernel for the f2fs evict_inode QEMU reproducer.
+# Build an x86_64 kernel for the intel-qep I/O-port BAR0 QEMU reproducer
+# (findings2/pci-bar-pattern.md §1).
 #
 # Required environment:
 #   LINUX_DIR     - Linux source tree (already cloned at the ref under test)
@@ -53,32 +54,24 @@ CONFIG="$BUILD_DIR/.config"
 # symbol below is forced/kept built-in and asserted `=y` after
 # olddefconfig.
 #
-# Honest notes on two symbols: the repro arms f2fs fault injection via
-# mount options, so F2FS_FAULT_INJECTION is load-bearing and must stay
-# built-in. The v4 guest producer mounts overlayfs (index=on,
-# nfs_export=on, uuid=off), so OVERLAY_FS is load-bearing too.
-# OVERLAY_FS_INDEX / OVERLAY_FS_NFS_EXPORT are NOT required for parsing
-# those runtime opts (fs/overlayfs/params.c accepts index/nfs_export/
-# uuid unconditionally; the Kconfig symbols only set the kernel
-# defaults) -- they are enabled so the defaults match the syzbot
-# intent even if busybox mount mangles an opt. Deps: NFS_EXPORT
-# depends on OVERLAY_FS_INDEX and !OVERLAY_FS_METACOPY (metacopy is
-# not enabled here). There is no OVERLAY_FS_UUID Kconfig symbol;
-# uuid= is a runtime-only enum. Boot-path configs
-# (BLK_DEV_INITRD/RD_GZIP for the gzipped initramfs,
+# intel-qep must be BUILT IN (=y, never =m): the guest loads no
+# modules, and the driver must be registered at boot so the guest can
+# force-bind it via driver_override (a module would need modprobe +
+# module packing, neither of which this harness does). Kconfig:
+# drivers/counter/Kconfig puts INTEL_QEP inside `if COUNTER`
+# (menuconfig COUNTER, tristate) and INTEL_QEP itself `depends on X86
+# && PCI`; so COUNTER=y is required for INTEL_QEP=y to survive
+# olddefconfig (with COUNTER=m, INTEL_QEP could only be =m). Both are
+# forced and asserted =y below. CONFIG_PCI is asserted =y too (it is
+# =y in x86_64 defconfig; the assert makes a defconfig change that
+# dropped it fail loudly here instead of silently in the guest).
+# Boot-path configs (BLK_DEV_INITRD/RD_GZIP for the gzipped initramfs,
 # SERIAL_8250/SERIAL_8250_CONSOLE for console=ttyS0, BINFMT_SCRIPT for
-# the #! /init) are likewise forced and asserted =y (audit2 m2).
+# the #! /init, DEVTMPFS for /dev) are likewise forced and asserted =y.
 scripts/config --file "$CONFIG" \
-    -e F2FS_FS \
-    -e F2FS_CHECK_FS \
-    -e F2FS_FS_XATTR \
-    -e F2FS_FS_POSIX_ACL \
-    -e F2FS_FAULT_INJECTION \
-    -e OVERLAY_FS \
-    -e OVERLAY_FS_INDEX \
-    -e OVERLAY_FS_NFS_EXPORT \
-    -e BLK_DEV_LOOP \
-    -e TMPFS \
+    -e COUNTER \
+    -e INTEL_QEP \
+    -e PCI \
     -e DEVTMPFS \
     -e BLK_DEV_INITRD \
     -e RD_GZIP \
@@ -86,7 +79,6 @@ scripts/config --file "$CONFIG" \
     -e SERIAL_8250_CONSOLE \
     -e BINFMT_SCRIPT \
     -e DEBUG_INFO_NONE \
-    -d OVERLAY_FS_METACOPY \
     -d DEBUG_INFO_BTF \
     -d DEBUG_INFO_BTF_MODULES \
     -d WERROR \
@@ -94,20 +86,13 @@ scripts/config --file "$CONFIG" \
     -d MODULE_SIG_ALL \
     -d MODULE_SIG_FORCE
 
-# The repro opens /dev/loop0..5 directly and never allocates via
-# /dev/loop-control, so pre-create enough loop devices explicitly
-# instead of trusting the Kconfig default (audit M3).
-scripts/config --file "$CONFIG" --set-val BLK_DEV_LOOP_MIN_COUNT 8
-
 make O="$BUILD_DIR" olddefconfig
 
 # The tweaks above must survive olddefconfig. Exact `=y` only (never
 # y-or-m): the guest loads no modules, so `=m` for any of these would
 # silently produce an unbootable-for-this-repro kernel (audit M3).
-for sym in CONFIG_F2FS_FS CONFIG_F2FS_CHECK_FS CONFIG_F2FS_FAULT_INJECTION \
-           CONFIG_OVERLAY_FS CONFIG_OVERLAY_FS_INDEX \
-           CONFIG_OVERLAY_FS_NFS_EXPORT CONFIG_BLK_DEV_LOOP CONFIG_TMPFS \
-           CONFIG_DEVTMPFS CONFIG_F2FS_FS_XATTR CONFIG_F2FS_FS_POSIX_ACL \
+for sym in CONFIG_INTEL_QEP CONFIG_COUNTER CONFIG_PCI \
+           CONFIG_DEVTMPFS \
            CONFIG_BLK_DEV_INITRD CONFIG_RD_GZIP CONFIG_SERIAL_8250 \
            CONFIG_SERIAL_8250_CONSOLE CONFIG_BINFMT_SCRIPT \
            CONFIG_DEBUG_INFO_NONE; do
@@ -116,11 +101,6 @@ for sym in CONFIG_F2FS_FS CONFIG_F2FS_CHECK_FS CONFIG_F2FS_FAULT_INJECTION \
         exit 1
     fi
 done
-
-if ! grep -q "^CONFIG_BLK_DEV_LOOP_MIN_COUNT=8$" "$CONFIG"; then
-    echo "::error::CONFIG_BLK_DEV_LOOP_MIN_COUNT is not =8 in $CONFIG after olddefconfig"
-    exit 1
-fi
 
 # bzImage only (audit M2): no module target and no module installation --
 # packing every defconfig module into an initramfs whose guest never
