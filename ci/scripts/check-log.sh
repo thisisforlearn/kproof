@@ -20,7 +20,10 @@
 #       ino:" warning (distinct from the delete-path f2fs_evict_inode
 #       warning), at least one arming line, the guest's
 #       "F2FS-REPRO: done" marker, and at least 2
-#       "finished rc=137" iteration lines.
+#       "iteration N finished rc=0" lines (v4 own-mount iterations
+#       log rc=0 only when the fail flag stayed clear for that
+#       iteration; the v3 "finished rc=137" setsid-kill artifact
+#       no longer exists).
 set -euo pipefail
 
 LOG="${1:?usage: check-log.sh <serial.log> <expect-crash|expect-clean>}"
@@ -107,8 +110,8 @@ expect-clean)
     grep -q "$ARMING_RE" "$LOG" || fail "no fault-injection arming evidence ('$ARMING_RE') in log; cannot attribute run to the armed repro"
     grep -q "$WARN_RE" "$LOG" || fail "fix warning ('$WARN_RE') never fired; the dirty-inode eviction path was not exercised (a delete-path 'f2fs_evict_inode: inode is dirty' warn does not count)"
     grep -q 'F2FS-REPRO: done' "$LOG" || fail "guest reproducer never completed (no 'F2FS-REPRO: done' marker)"
-    finished_count=$(grep -c 'finished rc=137' "$LOG" || true)
-    [ "$finished_count" -ge 2 ] || fail "expected at least 2 'finished rc=137' iteration lines, got $finished_count"
+    finished_count=$(grep -c 'finished rc=0' "$LOG" || true)
+    [ "$finished_count" -ge 2 ] || fail "expected at least 2 'iteration N finished rc=0' lines, got $finished_count"
     echo "PASS: no BUG/panic, fix warning fired, reproducer completed"
     ;;
 *)

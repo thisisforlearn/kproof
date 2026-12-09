@@ -55,8 +55,16 @@ CONFIG="$BUILD_DIR/.config"
 #
 # Honest notes on two symbols: the repro arms f2fs fault injection via
 # mount options, so F2FS_FAULT_INJECTION is load-bearing and must stay
-# built-in. The repro does not mount overlayfs; OVERLAY_FS is kept
-# built-in at ~zero cost as insurance only. Boot-path configs
+# built-in. The v4 guest producer mounts overlayfs (index=on,
+# nfs_export=on, uuid=off), so OVERLAY_FS is load-bearing too.
+# OVERLAY_FS_INDEX / OVERLAY_FS_NFS_EXPORT are NOT required for parsing
+# those runtime opts (fs/overlayfs/params.c accepts index/nfs_export/
+# uuid unconditionally; the Kconfig symbols only set the kernel
+# defaults) -- they are enabled so the defaults match the syzbot
+# intent even if busybox mount mangles an opt. Deps: NFS_EXPORT
+# depends on OVERLAY_FS_INDEX and !OVERLAY_FS_METACOPY (metacopy is
+# not enabled here). There is no OVERLAY_FS_UUID Kconfig symbol;
+# uuid= is a runtime-only enum. Boot-path configs
 # (BLK_DEV_INITRD/RD_GZIP for the gzipped initramfs,
 # SERIAL_8250/SERIAL_8250_CONSOLE for console=ttyS0, BINFMT_SCRIPT for
 # the #! /init) are likewise forced and asserted =y (audit2 m2).
@@ -67,6 +75,8 @@ scripts/config --file "$CONFIG" \
     -e F2FS_FS_POSIX_ACL \
     -e F2FS_FAULT_INJECTION \
     -e OVERLAY_FS \
+    -e OVERLAY_FS_INDEX \
+    -e OVERLAY_FS_NFS_EXPORT \
     -e BLK_DEV_LOOP \
     -e TMPFS \
     -e DEVTMPFS \
@@ -76,6 +86,7 @@ scripts/config --file "$CONFIG" \
     -e SERIAL_8250_CONSOLE \
     -e BINFMT_SCRIPT \
     -e DEBUG_INFO_NONE \
+    -d OVERLAY_FS_METACOPY \
     -d DEBUG_INFO_BTF \
     -d DEBUG_INFO_BTF_MODULES \
     -d WERROR \
@@ -94,7 +105,8 @@ make O="$BUILD_DIR" olddefconfig
 # y-or-m): the guest loads no modules, so `=m` for any of these would
 # silently produce an unbootable-for-this-repro kernel (audit M3).
 for sym in CONFIG_F2FS_FS CONFIG_F2FS_CHECK_FS CONFIG_F2FS_FAULT_INJECTION \
-           CONFIG_OVERLAY_FS CONFIG_BLK_DEV_LOOP CONFIG_TMPFS \
+           CONFIG_OVERLAY_FS CONFIG_OVERLAY_FS_INDEX \
+           CONFIG_OVERLAY_FS_NFS_EXPORT CONFIG_BLK_DEV_LOOP CONFIG_TMPFS \
            CONFIG_DEVTMPFS CONFIG_F2FS_FS_XATTR CONFIG_F2FS_FS_POSIX_ACL \
            CONFIG_BLK_DEV_INITRD CONFIG_RD_GZIP CONFIG_SERIAL_8250 \
            CONFIG_SERIAL_8250_CONSOLE CONFIG_BINFMT_SCRIPT \

@@ -1,8 +1,10 @@
 name: kproof kernel verify
 
 # kproof: boots a freshly built mainline kernel in QEMU and runs the
-# vendored syzbot reproducer for "kernel BUG in f2fs_evict_inode"
-# (extid 5c81eb8c0a380fa578b5), then checks the serial console:
+# v4 own-mount guest producer (busybox shell recreating the syzbot
+# CrashLog sequence for "kernel BUG in f2fs_evict_inode", extid
+# 5c81eb8c0a380fa578b5; no syz C binary is compiled any more), then
+# checks the serial console:
 #   baseline (no patch): must BUG at fs/f2fs/inode.c
 #   patched  (patches/*.patch applied): must warn ("inode is dirty")
 #            instead of BUGing, and the reproducer must complete
@@ -11,10 +13,9 @@ name: kproof kernel verify
 # workflow with kernel_ref=master to test current mainline instead.
 #
 # Config note (honest scope): build-kernel.sh enables F2FS fault
-# injection and overlayfs as built-ins. The reproducer arms f2fs fault
-# injection via mount options, so F2FS_FAULT_INJECTION must stay
-# built-in; overlayfs is not mounted by the reproducer and remains
-# cheap insurance only.
+# injection and overlayfs as built-ins. The guest producer arms f2fs
+# fault injection via mount options and mounts overlayfs, so
+# F2FS_FAULT_INJECTION and OVERLAY_FS must stay built-in.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
@@ -60,7 +61,6 @@ jobs:
             echo "SERIAL_LOG=$RUNNER_TEMP/serial.log"
             echo "KERNEL_IMAGE=$RUNNER_TEMP/build/arch/x86/boot/bzImage"
             echo "QEMU_DEBUG_LOG=$RUNNER_TEMP/qemu-debug.log"
-            echo "REPRO_BINARY=$RUNNER_TEMP/f2fs-repro"
           } >> "$GITHUB_ENV"
 
       - name: Clone Linux
@@ -122,15 +122,6 @@ jobs:
           cat "$RUNNER_TEMP/checkpatch.log"
           exit "$fail"
 
-      - name: Compile guest reproducer
-        run: |
-          gcc -static -O2 -pthread -o "$REPRO_BINARY" ci/repro/f2fs-repro.c
-          file "$REPRO_BINARY"
-          if ! file "$REPRO_BINARY" | grep -q 'statically linked'; then
-            echo "::error::$REPRO_BINARY is not statically linked"
-            exit 1
-          fi
-
       - name: Build kernel${{ matrix.apply_patch && ' with patch' || '' }}
         timeout-minutes: 120
         env:
@@ -140,7 +131,7 @@ jobs:
       - name: Build initramfs
         run: |
           BUSYBOX="$(dpkg -L busybox-static | grep -m1 '/busybox$')"
-          export BUSYBOX REPRO_BINARY
+          export BUSYBOX
           bash ci/scripts/make-initramfs.sh
 
       - name: Boot QEMU and capture serial console
