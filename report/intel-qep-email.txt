@@ -1,0 +1,58 @@
+To: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Cc: William Breathitt Gray <wbg@kernel.org>,
+    linux-iio@vger.kernel.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH] counter: intel-qep: reject non-memory BAR 0 in probe
+
+intel_qep_probe() maps BAR 0 with pcim_iomap_region(pci, 0, ...)
+and then unconditionally calls intel_qep_init(), whose first
+access is a readl() of QEPCON (offset 0x00) on the resulting
+cookie. If BAR 0 is an I/O-port BAR, pci_iomap() returns a port
+cookie rather than an MMIO mapping, and readl() dereferences
+that tiny cookie instead of issuing port I/O, faulting in
+probe.
+
+Normal PCI ID matching never binds this driver to such a
+device, but driver_override can force it: probe ignores the
+device id, so the dummy override id does not stop it.
+
+Reject the device with -ENODEV unless BAR 0 is IORESOURCE_MEM,
+checked after pcim_enable_device() and before the BAR is
+mapped (and before pci_set_master()). This mirrors the
+existing validation in xillybus_pcie and the analogous ioat
+fix, which place the same check between enabling the device
+and mapping its BAR.
+
+No Fixes tag: this driver never validated the BAR type, and
+no introducing commit is claimed. No syzbot report exists for
+this driver; this is a proactive fix for the same pattern.
+
+Testing: reproduced in QEMU by force-binding intel-qep via
+driver_override to an emulated PCI device with an I/O-port
+BAR 0: the unpatched kernel page-faults in intel_qep_init()
+(readl on the port cookie, CR2 = port + PIO_OFFSET); with
+this patch the probe rejects the device with -ENODEV and no
+fault. Harness: https://github.com/thisisforlearn/kproof
+(checkpatch --strict: 0 errors; git apply --check clean).
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/counter/intel-qep.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/counter/intel-qep.c b/drivers/counter/intel-qep.c
+index 3181da4..d7c4c3d 100644
+--- a/drivers/counter/intel-qep.c
++++ b/drivers/counter/intel-qep.c
+@@ -392,6 +392,11 @@ static int intel_qep_probe(struct pci_dev *pci, const struct pci_device_id *id)
+ 	if (ret)
+ 		return ret;
+ 
++	if (!(pci_resource_flags(pci, 0) & IORESOURCE_MEM)) {
++		dev_err(dev, "BAR 0 is not IORESOURCE_MEM\n");
++		return -ENODEV;
++	}
++
+ 	pci_set_master(pci);
+ 
+ 	regs = pcim_iomap_region(pci, 0, pci_name(pci));
