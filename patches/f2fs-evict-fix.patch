@@ -1,3 +1,5 @@
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+
 f2fs: don't BUG on dirty inode in f2fs_post_evict_inode()
 
 f2fs_post_evict_inode() calls f2fs_bug_on() on FI_DIRTY_INODE at
@@ -51,7 +53,7 @@ Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
  1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/fs/f2fs/inode.c b/fs/f2fs/inode.c
-index 9164a2b..7ac5bb7 100644
+index 9164a2b..2671ad5 100644
 --- a/fs/f2fs/inode.c
 +++ b/fs/f2fs/inode.c
 @@ -984,8 +984,14 @@ static void f2fs_post_evict_inode(struct inode *inode)
@@ -63,8 +65,8 @@ index 9164a2b..7ac5bb7 100644
 +				!is_sbi_flag_set(sbi, SBI_CP_DISABLED)) &&
 +				is_inode_flag_set(inode, FI_DIRTY_INODE)) {
 +		f2fs_warn_ratelimited(sbi,
-+			"f2fs_evict_inode: inode is dirty, ino:%llu",
-+			inode->i_ino);
++				      "f2fs_evict_inode: inode is dirty, ino:%llu",
++				      inode->i_ino);
 +		set_sbi_flag(sbi, SBI_NEED_FSCK);
 +		set_sbi_flag(sbi, SBI_IS_DIRTY);
 +	}

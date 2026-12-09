@@ -78,7 +78,14 @@ jobs:
         run: |
           : > "$RUNNER_TEMP/checkpatch.log"
           fail=0
-          for p in patches/*.patch; do
+          # Run from the kernel top-level, not the workspace: checkpatch.pl
+          # only parses the input as a diff (vs. plain text) when cwd is
+          # the kernel tree. From the workspace it flagged legal
+          # single-space diff context blanks as "trailing whitespace"
+          # ERRORs. Step-local only: later steps start fresh in the
+          # workspace, so the absolute patch glob keeps paths resolvable.
+          cd "$LINUX_DIR"
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
             log="$RUNNER_TEMP/checkpatch-$(basename "$p" .patch).log"
             echo "== $p ==" >> "$RUNNER_TEMP/checkpatch.log"
             set +e
