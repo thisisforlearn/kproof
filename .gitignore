@@ -4,3 +4,9 @@
 # Local test scratch
 /artifacts/
 *.log
+
+# Local-run artifacts (see ci/README.md)
+/build/
+/vmlinux
+/initramfs.cpio.gz
+/f2fs-repro

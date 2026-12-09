@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Pack a minimal busybox initramfs around the modules installed by
-# build-kernel.sh, plus the guest reproducer driver and binary.
+# Pack a minimal busybox initramfs plus the guest reproducer driver
+# and binary. No kernel modules are packed: the build installs no
+# modules into the staging tree and every filesystem/device on the
+# repro path is built into the kernel (see build-kernel.sh).
 #
 # Required environment:
-#   INITRAMFS_DIR   - staging directory (already contains lib/modules/<kver>)
+#   INITRAMFS_DIR   - staging directory for the initramfs contents
 #
 # Optional environment:
 #   INITRAMFS_IMAGE - output image (default: <INITRAMFS_DIR>.cpio.gz)
@@ -21,6 +23,33 @@ INITRAMFS_IMAGE="${INITRAMFS_IMAGE:-${INITRAMFS_DIR%/}.cpio.gz}"
 REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-f2fs.sh}"
 REPRO_BINARY="${REPRO_BINARY:-}"
 BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
+
+# Fail if the output image resolves inside the staging directory: the
+# archive would pack itself while find/cpio is running (audit m6).
+_image_abs="$INITRAMFS_IMAGE"
+_dir_abs="$INITRAMFS_DIR"
+case "$_image_abs" in
+    /*) ;;
+    *) _image_abs="$PWD/$_image_abs" ;;
+esac
+case "$_dir_abs" in
+    /*) ;;
+    *) _dir_abs="$PWD/$_dir_abs" ;;
+esac
+if [ "$_dir_abs" != "/" ]; then
+    _dir_abs="${_dir_abs%/}"
+fi
+if command -v realpath >/dev/null 2>&1; then
+    _image_abs="$(realpath -m "$_image_abs")"
+    _dir_abs="$(realpath -m "$_dir_abs")"
+fi
+case "$_image_abs" in
+    "$_dir_abs" | "$_dir_abs"/*)
+        echo "::error::INITRAMFS_IMAGE ($INITRAMFS_IMAGE) resolves inside INITRAMFS_DIR ($INITRAMFS_DIR); the archive would pack itself" >&2
+        exit 1
+        ;;
+esac
+unset _image_abs _dir_abs
 
 if [ -z "$BUSYBOX" ] || [ ! -x "$BUSYBOX" ]; then
     echo "::error::busybox not found; install busybox-static or set BUSYBOX" >&2
@@ -47,11 +76,55 @@ mkdir -p "$INITRAMFS_DIR"/bin "$INITRAMFS_DIR"/proc "$INITRAMFS_DIR"/sys \
 cp "$BUSYBOX" "$INITRAMFS_DIR/bin/busybox"
 chmod 0755 "$INITRAMFS_DIR/bin/busybox"
 
+# Verify the critical applets the guest actually uses exist in this
+# busybox; a blind symlink to a missing applet only fails inside the
+# guest (audit M6). Alignment, checked against the current
+# repro-f2fs.sh (setsid/process-group driver) + /init wrapper:
+#   sh/mount/sleep/poweroff/kill/printf - used directly by both
+#   setsid - repro process-group launch (audit1 guest B2); timeout
+#     is deliberately NOT used by the driver (it would orphan the
+#     workers), so timeout is not required -- it stays symlinked
+#     below as a harmless extra only.
+#   grep - /proc/filesystems f2fs check;  sed/awk - /proc/<pid>/stat
+#     survivor scan and /proc/mounts parsing in teardown
+#   mkdir/rm - /tmp probe;  sync/umount - teardown eviction steps
+#   ps/ls/cat/dd/env - prescribed critical set (audit M7 survivor
+#     scan alternate + guest tooling); retained as required even
+#     though the current driver scans /proc directly and does not
+#     invoke them -- stricter than current usage, all shipped by
+#     Ubuntu busybox-static.
+# seq is deliberately absent: repro-f2fs.sh uses shell arithmetic
+# (i=$((i + 1))), not seq.
+required_applets="sh mount sleep poweroff kill dd env setsid ps ls cat grep printf mkdir rm awk sed sync umount"
+if ! applet_list="$("$BUSYBOX" --list 2>/dev/null)"; then
+    applet_list="$("$BUSYBOX" --list-full 2>/dev/null)" || {
+        echo "::error::could not list applets from $BUSYBOX (--list and --list-full both failed)" >&2
+        exit 1
+    }
+fi
+# Normalize "--list-full" path entries (/bin/sh) to bare names.
+applet_names="$(printf '%s\n' "$applet_list" | sed 's|.*/||')"
+missing_applets=""
+for applet in $required_applets; do
+    if ! printf '%s\n' "$applet_names" | grep -qx "$applet"; then
+        missing_applets="$missing_applets $applet"
+    fi
+done
+if [ -n "$missing_applets" ]; then
+    echo "::error::$BUSYBOX is missing required busybox applets:$missing_applets" >&2
+    exit 1
+fi
+unset applet_list applet_names
+
+# Symlink list: the critical set above plus the previous extras.
+# setsid/ps added for the B2 process-group pattern, sync/rm for the
+# current driver's teardown//tmp-probe calls; timeout retained as an
+# extra only (see note above).
 for applet in \
     sh mount umount mkdir mknod cat grep sed sleep poweroff reboot halt \
     modprobe insmod rmmod lsmod dmesg ls printf cut head tail sort uniq wc \
     expr test true false date chmod uname readlink basename dirname awk tr \
-    find xargs timeout kill dd env
+    find xargs timeout kill dd env setsid ps sync rm
 do
     ln -sf busybox "$INITRAMFS_DIR/bin/$applet"
 done
@@ -81,9 +154,8 @@ poweroff -f
 EOF
 chmod 0755 "$INITRAMFS_DIR/init"
 
-if [ ! -d "$INITRAMFS_DIR/lib/modules" ]; then
-    echo "::warning::no $INITRAMFS_DIR/lib/modules - did build-kernel.sh run first?" >&2
-fi
+# No modules are packed (see header): nothing to warn about here.
+echo "Packing initramfs from $INITRAMFS_DIR (no kernel modules)"
 
 rm -f "$INITRAMFS_IMAGE"
 (

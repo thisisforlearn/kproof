@@ -1,46 +1,72 @@
-f2fs: don't BUG on dirty inode at eviction time
+f2fs: don't BUG on dirty inode in f2fs_post_evict_inode()
 
-f2fs_post_evict_inode() asserts with f2fs_bug_on() that FI_DIRTY_INODE
-is clear when an inode is evicted. That state is reachable with a
-live (non-deleted) inode: if the writeback of the inode fails
-silently -- e.g. f2fs_update_inode_cache() returns -ENOENT for a
-truncated node block without stopping the checkpoint -- the VFS
-clears I_DIRTY on success while FI_DIRTY_INODE stays set, and since
-f2fs_inode_dirtied() short-circuits once the flag is set, the inode
-is never re-queued. The same state is reached when an inode is
-evicted by the icache shrinker before its writeback ever ran.
+f2fs_post_evict_inode() calls f2fs_bug_on() on FI_DIRTY_INODE at
+eviction time. With CONFIG_F2FS_CHECK_FS=y that BUGs the kernel,
+under the existing !f2fs_cp_error()/!SBI_CP_DISABLED guard.
 
-With CONFIG_F2FS_CHECK_FS=y this becomes a kernel BUG during umount
-or memory-pressure inode pruning (syzbot: "kernel BUG in
-f2fs_evict_inode", still crashing on current master; with CHECK_FS=n
-the identical state is already tolerated as WARN + SBI_NEED_FSCK).
+One inferred route to this state: f2fs_update_inode_cache() is
+void and silently returns when its internal node lookup fails
+with -ENOENT (fs/f2fs/inode.c:766-767; the NAT lookup in
+fs/f2fs/node.c returns -ENOENT for NULL_ADDR/NEW_ADDR).
+f2fs_write_inode() then returns 0 (fs/f2fs/inode.c:810-813),
+reporting success even though FI_DIRTY_INODE remains set, and
+the f2fs_inode_dirtied() short-circuit suppresses VFS
+re-dirtying from there on. Syzbot shows the crash on master
+a881f0a8 on 2026-12-09 via kswapd prune and via umount
+(generic_shutdown_super); the caller is proven, the exact
+mechanism for a given crash is inferred.
 
-The delete path in the same function already handles this state by
-warning, syncing the inode metadata list and setting SBI_NEED_FSCK.
-Do the same here instead of panicking: the inode is being destroyed
-and f2fs_inode_synced() below already cleans up the DIRTY_META list.
+Keep the guard: dirty-at-evict is expected when checkpointing
+has stopped. Under cp_error, f2fs_write_inode() returns -EIO
+without clearing FI_DIRTY_INODE (fs/f2fs/inode.c:798-799);
+with SBI_CP_DISABLED and no space it returns -ENOSPC after
+re-dirtying (fs/f2fs/inode.c:801-804). Warn and set the fsck
+flags only under the same condition that previously BUGged,
+matching CHECK_FS=n tolerance under the guard, and stay silent
+in the excluded states as today.
+
+Set SBI_IS_DIRTY together with SBI_NEED_FSCK (precedents:
+fs/f2fs/file.c:2579-2581 sets both; fs/f2fs/checkpoint.c:1917
+re-dirties the superblock the same way). SBI_NEED_FSCK alone
+is in-memory only; SBI_IS_DIRTY makes f2fs_put_super() run a
+checkpoint, so update_ckpt_flags() copies CP_FSCK_FLAG to
+disk. On read-only mounts no checkpoint can persist it, so
+there it remains in-memory only.
+
+Use f2fs_warn_ratelimited(), as eviction also runs in reclaim
+(kswapd prune). Leave f2fs_inode_synced() below unchanged: it
+unlinks the inode from DIRTY_META and clears FI_DIRTY_INODE;
+it does not sync anything. Do not change the producers: the
+silent -ENOENT above remains a follow-up, and a crash before
+evict already lost this signal today, so there is no
+regression. Leave the adjacent get_dirty_pages() BUG in
+f2fs_pre_evict_inode() (fs/f2fs/inode.c:877) untouched: it is a
+different invariant, checked after truncate_inode_pages_final().
 
 Reported-by: syzbot+5c81eb8c0a380fa578b5@syzkaller.appspotmail.com
 Closes: https://syzkaller.appspot.com/bug?extid=5c81eb8c0a380fa578b5
 Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
 ---
- fs/f2fs/inode.c | 7 ++++---
- 1 file changed, 4 insertions(+), 3 deletions(-)
+ fs/f2fs/inode.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/fs/f2fs/inode.c b/fs/f2fs/inode.c
-index 9164a2b..5b28373 100644
+index 9164a2b..7ac5bb7 100644
 --- a/fs/f2fs/inode.c
 +++ b/fs/f2fs/inode.c
-@@ -983,9 +983,10 @@ static void f2fs_post_evict_inode(struct inode *inode)
- 	stat_sub_compr_blocks(inode,
+@@ -984,8 +984,14 @@ static void f2fs_post_evict_inode(struct inode *inode)
  			atomic_read(&fi->i_compr_blocks));
  
--	if (likely(!f2fs_cp_error(sbi) &&
+ 	if (likely(!f2fs_cp_error(sbi) &&
 -				!is_sbi_flag_set(sbi, SBI_CP_DISABLED)))
 -		f2fs_bug_on(sbi, is_inode_flag_set(inode, FI_DIRTY_INODE));
-+	if (is_inode_flag_set(inode, FI_DIRTY_INODE)) {
-+		f2fs_warn(sbi, "%s: inode is dirty, ino=%llx", __func__, inode->i_ino);
++				!is_sbi_flag_set(sbi, SBI_CP_DISABLED)) &&
++				is_inode_flag_set(inode, FI_DIRTY_INODE)) {
++		f2fs_warn_ratelimited(sbi,
++			"f2fs_evict_inode: inode is dirty, ino:%llu",
++			inode->i_ino);
 +		set_sbi_flag(sbi, SBI_NEED_FSCK);
++		set_sbi_flag(sbi, SBI_IS_DIRTY);
 +	}
  
  	/*

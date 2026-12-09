@@ -10,6 +10,12 @@ name: kproof kernel verify
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
 #
+# Config note (honest scope): build-kernel.sh also enables
+# F2FS fault-injection and overlayfs as built-ins. The vendored C
+# reproducer does not textually mount overlayfs or pass a
+# fault_injection= option today; those built-ins are cheap insurance
+# against mount-option drift, not a claim that the repro uses them.
+#
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 
@@ -35,14 +41,14 @@ jobs:
         apply_patch: [false, true]
     steps:
       - name: Checkout test repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build and QEMU dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential cpio flex kmod libelf-dev libssl-dev \
-            qemu-system-x86 busybox-static xz-utils
+            bc bison build-essential cpio file flex kmod libelf-dev libssl-dev \
+            perl qemu-system-x86 busybox-static xz-utils
 
       - name: Prepare paths
         run: |
@@ -73,10 +79,24 @@ jobs:
           : > "$RUNNER_TEMP/checkpatch.log"
           fail=0
           for p in patches/*.patch; do
+            log="$RUNNER_TEMP/checkpatch-$(basename "$p" .patch).log"
             echo "== $p ==" >> "$RUNNER_TEMP/checkpatch.log"
-            perl "$LINUX_DIR/scripts/checkpatch.pl" --strict "$p" >> "$RUNNER_TEMP/checkpatch.log" 2>&1 || true
-            if grep -q '^ERROR' "$RUNNER_TEMP/checkpatch.log"; then
-              # Only fail on ERRORs from this patch file's section.
+            set +e
+            perl "$LINUX_DIR/scripts/checkpatch.pl" --strict "$p" > "$log" 2>&1
+            rc=$?
+            set -e
+            cat "$log" >> "$RUNNER_TEMP/checkpatch.log"
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+              echo "::error::checkpatch.pl failed rc=$rc for $p (see artifact)"
+              fail=1
+              continue
+            fi
+            if ! grep -q '^total:' "$log"; then
+              echo "::error::checkpatch.pl produced no 'total:' summary for $p (did it run?)"
+              fail=1
+              continue
+            fi
+            if grep -q '^ERROR' "$log"; then
               echo "::error::checkpatch reported ERRORs for $p (see artifact)"
               fail=1
             fi
@@ -88,6 +108,10 @@ jobs:
         run: |
           gcc -static -O2 -pthread -o "$REPRO_BINARY" ci/repro/f2fs-repro.c
           file "$REPRO_BINARY"
+          if ! file "$REPRO_BINARY" | grep -q 'statically linked'; then
+            echo "::error::$REPRO_BINARY is not statically linked"
+            exit 1
+          fi
 
       - name: Build kernel${{ matrix.apply_patch && ' with patch' || '' }}
         timeout-minutes: 120
@@ -102,33 +126,54 @@ jobs:
           bash ci/scripts/make-initramfs.sh
 
       - name: Boot QEMU and capture serial console
-        run: bash ci/scripts/run-qemu.sh || true
+        env:
+          QEMU_TIMEOUT: "900"
+        run: |
+          # The Evaluate step below supersedes the QEMU rc by design
+          # (audit m4): it gates on serial-log content, so a timeout
+          # kill after the proof strings already printed is not a
+          # failure. Echo the rc for triage instead of masking it
+          # with `|| true`.
+          set +e
+          bash ci/scripts/run-qemu.sh
+          echo "qemu rc=$?"
 
       - name: Evaluate serial log
         if: always()
+        env:
+          APPLY_PATCH: ${{ matrix.apply_patch }}
         run: |
           if [ ! -s "$SERIAL_LOG" ]; then
             echo "::error::no serial log at $SERIAL_LOG"
             exit 1
           fi
-          if [ "${{ matrix.apply_patch }}" = "true" ]; then
+          if [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean
           else
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash
           fi
 
-      - name: Upload artifacts
+      - name: Upload required artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: serial-${{ matrix.apply_patch && 'patched' || 'baseline' }}
           path: |
             ${{ runner.temp }}/serial.log
-            ${{ runner.temp }}/qemu-debug.log
-            ${{ runner.temp }}/checkpatch.log
             ${{ runner.temp }}/build/arch/x86/boot/bzImage
-            ${{ runner.temp }}/build/vmlinux
-            ${{ runner.temp }}/initramfs.cpio.gz
             ${{ runner.temp }}/build/.config
+            ${{ runner.temp }}/initramfs.cpio.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: debug-${{ matrix.apply_patch && 'patched' || 'baseline' }}
+          path: |
+            ${{ runner.temp }}/qemu-debug.log
+            ${{ runner.temp }}/build/vmlinux
+            ${{ runner.temp }}/checkpatch.log
           if-no-files-found: warn
           retention-days: 14
