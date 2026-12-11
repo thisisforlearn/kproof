@@ -168,8 +168,11 @@ fi
 # --- sbitmap KUnit signatures (expect-kunit-pass / expect-kunit-fail) -------
 # KTAP lines for the "sbitmap" suite (lib/kunit/test.c, see header):
 #   suite header:  "    KTAP version 1" / "    # Subtest: sbitmap"
-#   case lines:    "    ok|not ok <n> - sbitmap_<case>"
-#   suite line:    "ok|not ok <n> - sbitmap"
+#   case lines:    "    ok|not ok <n> sbitmap_<case>" (the " - "
+#                  separator is optional across KTAP versions;
+#                  this tree emits no dash — verified on run
+#                  48756995122 serials)
+#   suite line:    "ok|not ok <n> sbitmap"
 # The patterns allow any prefix before the result token (kernel
 # timestamps "[    1.234570] ", bare KTAP lines, or extra indentation)
 # and require the description to be exactly the suite name or a case
@@ -178,9 +181,9 @@ fi
 # line also matches the loose `ok` pattern (the "ok" inside "not ok")
 # -- so ok lines are always counted with the not-ok pattern filtered
 # out (see kunit_common_checks).
-KUNIT_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+-[[:space:]]+sbitmap(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
-KUNIT_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+-[[:space:]]+sbitmap(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
-KUNIT_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+-[[:space:]]+sbitmap[[:space:]]*$'
+KUNIT_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?sbitmap(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+KUNIT_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?sbitmap(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+KUNIT_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?sbitmap[[:space:]]*$'
 
 # Shared KUnit preconditions: a KTAP header proving the sbitmap suite
 # started, and the guest finisher's completion marker proving the
