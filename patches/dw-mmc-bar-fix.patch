@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Thu, 11 Dec 2026 12:01:00 +0000
+Subject: [PATCH] mmc: dw_mmc-pci: reject non-memory BAR 2 in probe
+
+dw_mci_pci_probe() maps BAR 2 (BAR_2) with
+pcim_iomap_region() into host->regs, and dw_mci_probe()
+then accesses it with raw readl_relaxed() via mci_readl()
+(first read is SDMMC_HCON). If BAR 2 is an I/O port BAR,
+pci_iomap() returns a port cookie rather than an MMIO
+mapping, and readl_relaxed() dereferences that tiny cookie
+instead of issuing port I/O, faulting in probe.
+
+Normal PCI ID matching never binds this driver to such a
+device, but driver_override can force it: probe ignores
+the entries parameter, so the dummy override id does not
+stop it.
+
+Reject the device with -ENODEV unless BAR 2 is
+IORESOURCE_MEM, checked after pcim_enable_device() and
+before dw_mci_alloc_host() and before the BAR is mapped.
+This mirrors the existing BAR type check in sdhci-pci in
+the same subsystem and the analogous ioat fix
+(ioat/xillybus pattern), which place the same check
+between enabling the device and mapping its BAR.
+
+No Fixes tag: this driver never validated the BAR type, and
+no introducing commit is claimed. No syzbot report exists for
+this driver; this is a proactive fix for the same pattern.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/mmc/host/dw_mmc-pci.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/mmc/host/dw_mmc-pci.c b/drivers/mmc/host/dw_mmc-pci.c
+index a2e1b4d..8cd2d11 100644
+--- a/drivers/mmc/host/dw_mmc-pci.c
++++ b/drivers/mmc/host/dw_mmc-pci.c
+@@ -39,6 +39,11 @@ static int dw_mci_pci_probe(struct pci_dev *pdev,
+ 	if (ret)
+ 		return ret;
+ 
++	if (!(pci_resource_flags(pdev, BAR_2) & IORESOURCE_MEM)) {
++		dev_err(&pdev->dev, "BAR %d is not iomem. Aborting.\n", BAR_2);
++		return -ENODEV;
++	}
++
+ 	host = dw_mci_alloc_host(&pdev->dev);
+ 	if (IS_ERR(host))
+ 		return PTR_ERR(host);

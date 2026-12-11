@@ -1,24 +1,35 @@
 name: kproof kernel verify
 
 # kproof: boots a freshly built mainline kernel in QEMU and runs the
-# intel-qep guest reproducer (busybox shell force-binding the built-in
-# intel-qep driver via driver_override to a QEMU PCI device whose BAR0
-# is an I/O port -- ne2k_pci -- for the "raw readl on a pcim_iomap
-# I/O-port cookie" bug, findings2/pci-bar-pattern.md §1), then checks
-# the serial console:
-#   baseline (no patch): must page-fault in intel_qep_readl/init/probe
-#            with CR2 == BAR0 port + 0x10000 + QEPCON offset 0x00
-#   patched  (patches/*.patch applied): the probe must reject the
-#            non-MEM BAR before iomapping (bind rc != 0), no oops, and
-#            the reproducer must complete
+# generic BAR-bind guest reproducer (busybox shell force-binding a
+# built-in PCI driver via driver_override to a QEMU PCI device whose
+# target BAR is an I/O port -- the "raw readl on a pcim_iomap I/O-port
+# cookie" bug class, findings2/pci-bar-pattern.md), then checks the
+# serial console:
+#   baseline (no patch): must page-fault at a RIP matching the matrix
+#            driver's rip_re, within 30 lines of the BUG header, with
+#            CR2 == BAR port + 0x10000 + fault offset
+#   patched  (exactly the matrix driver's patch in patches/ applied):
+#            the probe must reject the non-MEM BAR before iomapping
+#            (bind rc != 0), no oops, and the reproducer must complete
+#
+# Matrix: 3 drivers x {baseline, patched} = 6 jobs (fail-fast: false),
+# named "<driver> baseline|patched". Per-driver values (config symbol,
+# BAR, fault offset, QEMU target device hint, RIP regex, patch file)
+# are verified in-tree; see findings3/fix-bar-harness.md and ci/README.md.
+# The historically-green intel-qep patch (patches/intel-qep-bar-fix.patch)
+# remains in patches/ for reference but is NOT part of this matrix; its
+# guest driver (ci/scripts/repro-intel-qep.sh) is likewise unreferenced
+# by this workflow.
 #
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
 #
-# Config note (honest scope): build-kernel.sh enables INTEL_QEP (and
-# its parent COUNTER) as built-ins (=y, never =m). The guest loads no
-# modules, so the driver must be registered at boot for the
-# driver_override bind to work; CONFIG_INTEL_QEP=y is load-bearing.
+# Config note (honest scope): build-kernel.sh enables the matrix driver
+# (and its Kconfig parents) as built-ins (=y, never =m; COMPILE_TEST=y
+# only for dw_mmc_pci, whose MMC_DW dependency is arch-restricted). The
+# guest loads no modules, so the driver must be registered at boot for
+# the driver_override bind to work.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
@@ -36,13 +47,67 @@ permissions:
 
 jobs:
   qemu-repro:
-    name: ${{ matrix.apply_patch && 'patched' || 'baseline' }}
+    name: ${{ matrix.driver }} ${{ matrix.apply_patch && 'patched' || 'baseline' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        apply_patch: [false, true]
+        include:
+          # m_can_pci: BAR0 IO + INTx (ne2k_pci), CREL read at offset 0x00.
+          # RIP: readl in iomap_read_reg (m_can_pci.c:35-40), via m_can_read
+          # (m_can.c:331, inline) <- m_can_check_core_release (m_can.c:1691)
+          # <- m_can_pci_probe (m_can_pci.c:87).
+          - driver: m_can_pci
+            apply_patch: false
+            patch_file: m-can-bar-fix.patch
+            bar: "0"
+            offset: "0x00"
+            devhint: ne2k
+            rip_re: "iomap_read_reg|m_can_read|m_can_check_core_release|m_can_pci_probe"
+          - driver: m_can_pci
+            apply_patch: true
+            patch_file: m-can-bar-fix.patch
+            bar: "0"
+            offset: "0x00"
+            devhint: ne2k
+            rip_re: "iomap_read_reg|m_can_read|m_can_check_core_release|m_can_pci_probe"
+          # intel-ish (sysfs driver intel-ish-ipc): BAR0 IO + INTx (ne2k_pci),
+          # IPC_REG_HOST_COMM read at offset 0x38. RIP: ish_reg_read (inline,
+          # ipc.c:30-35) <- ish_set_host_rdy (ipc.c:175) <- ish_hw_start
+          # (ipc.c:858) <- ish_init (pci-ish.c:127) <- ish_probe (pci-ish.c:180).
+          - driver: intel-ish
+            apply_patch: false
+            patch_file: intel-ish-bar-fix.patch
+            bar: "0"
+            offset: "0x38"
+            devhint: ne2k
+            rip_re: "ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe"
+          - driver: intel-ish
+            apply_patch: true
+            patch_file: intel-ish-bar-fix.patch
+            bar: "0"
+            offset: "0x38"
+            devhint: ne2k
+            rip_re: "ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe"
+          # dw_mmc_pci: BAR2 IO on the pc machine's integrated piix3-ide
+          # (8086:7010), SDMMC_HCON read at offset 0x70. RIP: dw_mci_probe
+          # (dw_mmc.c:3273; mci_readl is a macro, dw_mmc.h:494-495, so it
+          # produces no symbol of its own) <- dw_mci_pci_probe (dw_mmc-pci.c:32).
+          - driver: dw_mmc_pci
+            apply_patch: false
+            patch_file: dw-mmc-bar-fix.patch
+            bar: "2"
+            offset: "0x70"
+            devhint: piix3-ide
+            rip_re: "dw_mci_probe|dw_mci_pci_probe|mci_readl"
+          - driver: dw_mmc_pci
+            apply_patch: true
+            patch_file: dw-mmc-bar-fix.patch
+            bar: "2"
+            offset: "0x70"
+            devhint: piix3-ide
+            rip_re: "dw_mci_probe|dw_mci_pci_probe|mci_readl"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -78,6 +143,8 @@ jobs:
 
       - name: Checkpatch (patched kernel only)
         if: ${{ matrix.apply_patch }}
+        env:
+          PATCH_FILE: ${{ matrix.patch_file }}
         run: |
           : > "$RUNNER_TEMP/checkpatch.log"
           fail=0
@@ -86,17 +153,27 @@ jobs:
           # the kernel tree. From the workspace it flagged legal
           # single-space diff context blanks as "trailing whitespace"
           # ERRORs. Step-local only: later steps start fresh in the
-          # workspace, so the absolute patch glob keeps paths resolvable.
+          # workspace, so the absolute patch path keeps paths resolvable.
           cd "$LINUX_DIR"
-          # Zero-patch guard (audit2 m5): without nullglob the loop would
-          # run once on the literal glob and perl would die rc=255 blaming
-          # checkpatch for a missing patch. This step only runs in the
-          # patched leg, so zero patches is a harness bug: fail loud.
+          # Scoped to exactly this matrix driver's patch (logic otherwise
+          # unchanged: cd kernel, per-patch logs): patches/ holds several
+          # drivers' patches, and a patched job must only apply/check its
+          # own. Zero-patch guard (audit2 m5): the single candidate is
+          # collected under nullglob so a missing patch yields an empty
+          # array and the loud guard below, not a literal-glob perl death.
+          # This step only runs in the patched leg, so a missing matrix
+          # patch is a harness bug: fail loud.
           shopt -s nullglob
-          patches=("$GITHUB_WORKSPACE"/patches/*.patch)
+          candidates=("$GITHUB_WORKSPACE/patches/$PATCH_FILE")
           shopt -u nullglob
+          patches=()
+          for c in "${candidates[@]}"; do
+            if [ -f "$c" ]; then
+              patches+=("$c")
+            fi
+          done
           if [ "${#patches[@]}" -eq 0 ]; then
-            echo "::error::no patches to check in $GITHUB_WORKSPACE/patches (patched leg with no patch is a harness bug)"
+            echo "::error::matrix patch $PATCH_FILE (${GITHUB_WORKSPACE}/patches/$PATCH_FILE) not found (patched leg with no patch is a harness bug)"
             exit 1
           fi
           for p in "${patches[@]}"; do
@@ -128,6 +205,8 @@ jobs:
       - name: Build kernel${{ matrix.apply_patch && ' with patch' || '' }}
         timeout-minutes: 120
         env:
+          KPROOF_DRIVER: ${{ matrix.driver }}
+          PATCH_FILE: ${{ matrix.patch_file }}
           APPLY_PATCH: ${{ matrix.apply_patch }}
         run: bash ci/scripts/build-kernel.sh
 
@@ -140,6 +219,10 @@ jobs:
       - name: Boot QEMU and capture serial console
         env:
           QEMU_TIMEOUT: "900"
+          KPROOF_DRIVER: ${{ matrix.driver }}
+          KPROOF_BAR: ${{ matrix.bar }}
+          KPROOF_OFF: ${{ matrix.offset }}
+          KPROOF_DEVHINT: ${{ matrix.devhint }}
         run: |
           # The Evaluate step below supersedes the QEMU rc by design
           # (audit m4): it gates on serial-log content, so a timeout
@@ -154,15 +237,16 @@ jobs:
         if: always()
         env:
           APPLY_PATCH: ${{ matrix.apply_patch }}
+          RIP_RE: ${{ matrix.rip_re }}
         run: |
           if [ ! -s "$SERIAL_LOG" ]; then
             echo "::error::no serial log at $SERIAL_LOG"
             exit 1
           fi
           if [ "$APPLY_PATCH" = "true" ]; then
-            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean
+            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean "$RIP_RE"
           else
-            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash
+            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash "$RIP_RE"
           fi
 
       # m1: if-no-files-found:error is collective (upload-artifact
@@ -172,7 +256,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: serial-${{ matrix.apply_patch && 'patched' || 'baseline' }}
+          name: serial-${{ matrix.driver }}-${{ matrix.apply_patch && 'patched' || 'baseline' }}
           path: |
             ${{ runner.temp }}/serial.log
             ${{ runner.temp }}/build/arch/x86/boot/bzImage
@@ -185,7 +269,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: debug-${{ matrix.apply_patch && 'patched' || 'baseline' }}
+          name: debug-${{ matrix.driver }}-${{ matrix.apply_patch && 'patched' || 'baseline' }}
           path: |
             ${{ runner.temp }}/qemu-debug.log
             ${{ runner.temp }}/build/vmlinux
