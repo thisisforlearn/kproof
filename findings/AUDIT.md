@@ -15,6 +15,10 @@
   `findings/fix5-producer.md`), so no CI run is green and none is
   claimed. Submission e-mail draft exists at
   `report/f2fs-evict-email.txt` with honest testing wording.
+  Later additions: intel-qep run `48394127917` GREEN (both legs);
+  intel-ish run `48752598298` GREEN (both legs, CR2=0x1c038 in
+  `ish_hw_start`); m_can/dw_mmc archived (probe preemptions, see
+  fix-wave rows in findings3/).
 - Update rule: append each fix wave / audit round as it completes, with
   date and evidence paths. Do not rewrite earlier rounds; superseded
   verdicts stay visible and are marked superseded.

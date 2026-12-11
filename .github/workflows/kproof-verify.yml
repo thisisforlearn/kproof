@@ -54,24 +54,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # m_can_pci: BAR0 IO + INTx (ne2k_pci), CREL read at offset 0x00.
-          # RIP: readl in iomap_read_reg (m_can_pci.c:35-40), via m_can_read
-          # (m_can.c:331, inline) <- m_can_check_core_release (m_can.c:1691)
-          # <- m_can_pci_probe (m_can_pci.c:87).
-          - driver: m_can_pci
-            apply_patch: false
-            patch_file: m-can-bar-fix.patch
-            bar: "0"
-            offset: "0x00"
-            devhint: ne2k
-            rip_re: "iomap_read_reg|m_can_read|m_can_check_core_release|m_can_pci_probe"
-          - driver: m_can_pci
-            apply_patch: true
-            patch_file: m-can-bar-fix.patch
-            bar: "0"
-            offset: "0x00"
-            devhint: ne2k
-            rip_re: "iomap_read_reg|m_can_read|m_can_check_core_release|m_can_pci_probe"
+          # NOTE: m_can_pci / dw_mmc_pci entries were removed after
+          # run 48750015066: both probes exit before any BAR access
+          # on a foreign bind (m_can: missing bosch,mram-cfg fwnode
+          # -EINVAL; dw_mmc: platform-data bus-speed -EINVAL), so no
+          # baseline fault is reachable via driver_override. Their
+          # patches are archived in patches/archive/ (findings3/).
           # intel-ish (sysfs driver intel-ish-ipc): BAR0 IO + INTx (ne2k_pci),
           # IPC_REG_HOST_COMM read at offset 0x38. RIP: ish_reg_read (inline,
           # ipc.c:30-35) <- ish_set_host_rdy (ipc.c:175) <- ish_hw_start
@@ -90,24 +78,6 @@ jobs:
             offset: "0x38"
             devhint: ne2k
             rip_re: "ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe"
-          # dw_mmc_pci: BAR2 IO on the pc machine's integrated piix3-ide
-          # (8086:7010), SDMMC_HCON read at offset 0x70. RIP: dw_mci_probe
-          # (dw_mmc.c:3273; mci_readl is a macro, dw_mmc.h:494-495, so it
-          # produces no symbol of its own) <- dw_mci_pci_probe (dw_mmc-pci.c:32).
-          - driver: dw_mmc_pci
-            apply_patch: false
-            patch_file: dw-mmc-bar-fix.patch
-            bar: "2"
-            offset: "0x70"
-            devhint: piix3-ide
-            rip_re: "dw_mci_probe|dw_mci_pci_probe|mci_readl"
-          - driver: dw_mmc_pci
-            apply_patch: true
-            patch_file: dw-mmc-bar-fix.patch
-            bar: "2"
-            offset: "0x70"
-            devhint: piix3-ide
-            rip_re: "dw_mci_probe|dw_mci_pci_probe|mci_readl"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

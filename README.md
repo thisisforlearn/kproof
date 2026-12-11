@@ -80,6 +80,14 @@ in QEMU, both legs green**: baseline page-faults in
 `intel_qep_probe` (CR2=0x101f0) when force-bound to an I/O-port-BAR
 device, patched kernel rejects it with `-ENODEV`
 (https://github.com/thisisforlearn/kproof/actions/runs/48394127917).
+A third fix of the same BAR class, `intel-ish`
+(`patches/intel-ish-bar-fix.patch`, draft
+`report/intel-ish-email.txt`), is likewise **verified green
+end-to-end** (run 48752598298: baseline `#PF` in
+`ish_hw_start`, CR2=0x1c038; patched rejects `-ENODEV`).
+The sibling m_can_pci/dw_mmc_pci fixes are archived in
+`patches/archive/` — their probes exit before any BAR access
+on a foreign bind, so no baseline fault is reachable there.
 Audit loops are recorded in `findings/AUDIT.md`.
 
 An earlier candidate (an `ioat_pci_probe` I/O-port BAR0 fault) was fully
