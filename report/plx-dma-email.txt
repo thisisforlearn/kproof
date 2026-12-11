@@ -1,0 +1,70 @@
+To: Logan Gunthorpe <logang@deltatee.com>
+Cc: Vinod Koul <vkoul@kernel.org>,
+    dmaengine@vger.kernel.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH] dmaengine: plx_dma: reject non-memory BAR 0 in probe
+
+plx_dma_probe() maps BAR 0 with pcim_iomap_regions(), stores
+the cookie in plxdev->bar in plx_dma_create(), and registers a
+DMA_MEMCPY dmaengine device without ever checking that BAR 0
+is IORESOURCE_MEM. If BAR 0 is an I/O-port BAR,
+pcim_iomap_regions() returns a port cookie (not an ioremap()),
+and the raw readl()/writel()/writew() accessors used later
+dereference that cookie as if it were MMIO.
+
+Normal PCI ID matching never binds this driver to such a
+device (the id table is PLX 0x87D0, system-other), but
+driver_override can force it: probe ignores the device id,
+so the dummy override id does not stop it. Probe itself
+never touches the BAR, so it succeeds and registers the
+device; the fault is deferred to first use -- e.g. the
+writel() in plx_dma_alloc_chan_resources() when a dmaengine
+client allocates a channel, or the readl() in
+__plx_dma_stop() reached from plx_dma_remove() on unbind.
+
+Reject the device with -ENODEV unless BAR 0 is
+IORESOURCE_MEM, checked immediately before
+pcim_iomap_regions() and after pcim_enable_device(). The
+poisoned cookie is then never stored and the device never
+registers, closing all later fault-on-use sites at once.
+
+This mirrors the existing validation in xillybus_pcie and
+the analogous ioat and intel-qep fixes, which place the
+same check between enabling the device and mapping its BAR.
+
+No Fixes tag: this driver never validated the BAR type, and
+no introducing commit is claimed.
+
+Testing: reproduced in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/48821571666):
+force-binding plx_dma via driver_override to the ne2k
+function 0000:00:03.0 (I/O-port BAR 0 at port 0xc000) probes
+OK and registers the device, then an unbind faults in
+__plx_dma_stop() (readl of PLX_REG_CTRL on the port cookie;
+CR2=0x1c238 = 0xc000 + PIO_OFFSET 0x10000 + 0x238); with this
+patch the probe rejects the device with -ENODEV, nothing
+registers, and there is no fault. checkpatch --strict:
+0 errors; git apply --check clean.
+Harness: https://github.com/thisisforlearn/kproof
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/dma/plx_dma.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/dma/plx_dma.c b/drivers/dma/plx_dma.c
+index 409898e..1d9f43d 100644
+--- a/drivers/dma/plx_dma.c
++++ b/drivers/dma/plx_dma.c
+@@ -567,6 +567,11 @@ static int plx_dma_probe(struct pci_dev *pdev,
+ 	if (rc)
+ 		return rc;
+ 
++	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM)) {
++		dev_err(&pdev->dev, "BAR 0 is not IORESOURCE_MEM\n");
++		return -ENODEV;
++	}
++
+ 	rc = pcim_iomap_regions(pdev, 1, KBUILD_MODNAME);
+ 	if (rc)
+ 		return rc;

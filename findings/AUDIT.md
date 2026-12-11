@@ -69,6 +69,10 @@ All runs: https://github.com/thisisforlearn/kproof/actions/runs/<id>
 | 48378148174 | `62e0787`, producer v4 own-mount overlay | **Fail** — all steps green except Evaluate; guest died early (ash `: >` special-builtin exit, fixed in wave 5); baseline serial evidence in `findings/fix4-serial-forensics.md` |
 | 48382701675 | `a897710`, producer v5 | **Fail** — all steps green except Evaluate; harness mechanics complete (arming ×9 lines, overlay OK on tmpfs fallback, footer ×6, iterations rc=0, done) but root mkdirs still E2BIG and each iteration stop-checkpoints, so no BUG/warn. **Not green — do not cite as proof** |
 | 48394127917 | `ec207a9`, intel-qep BAR fix + harness pivot | **GREEN — both legs pass.** Baseline: `#PF` in `intel_qep_probe+0xaf`, `CR2=0x101f0` (= port 0x1f0 + PIO_OFFSET 0x10000 + QEPCON 0x0) on force-bind to piix3-ide `0000:00:01.1`; patched: probe rejects `-ENODEV`, no fault, checker PASS. First fully-green end-to-end proof in this repo |
+| 48752598298 | intel-ish BAR fix | **GREEN — both legs.** Baseline `#PF` CR2=0x1c038 in `ish_hw_start`; patched rejects `-ENODEV` |
+| 48776777043 | combined matrix | **GREEN — 8/8 legs** (sbitmap, SELinux, GFS2, jffs2 × baseline/patched) |
+| 48817623131 | plx_dma first attempt (10 legs) | **Fail×3, rest green** — plx guest compared `kproof_off` against 570 instead of 568 (0x238); GFS2 patched `LS_RC=` serial line dropped by printk interleave (EIO evidence present). Both harness bugs fixed in `3c831fd`, checker tolerance re-validated against the real patched serial |
+| 48821571666 | `3c831fd`, 12-leg matrix | **GREEN — 12/12 legs.** New: plx_dma (baseline binds OK on ne2k I/O BAR0 `0xc000`, unbind faults in `__plx_dma_stop+0xe`, CR2=0x1c238=port+0x10000+0x238; patched `-ENODEV`) and gpio-merrifield (baseline faults in `mrfld_gpio_probe+0x52` on piix3-ide I/O BAR1 `0x3f6`, CR2=0x103f6; patched `-ENODEV` both BARs). Regressions sbitmap/SELinux/GFS2/jffs2 all re-verified green (GFS2 baseline is the intentional spin leg, ends via guest watchdog) |
 
 Rule (from `findings/audit2-docs.md` B1): link a run with its live
 status as soon as it exists; never present it as proof until both

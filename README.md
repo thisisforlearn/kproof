@@ -93,7 +93,18 @@ Three further fixes are likewise **verified green end-to-end**
 [KUnit series], `selinux` policydb leak, and `gfs2` lf_depth
 validation, plus `jffs2` INO_STATE_CLEARING handling — patches in
 `patches/`, e-mail drafts in `report/` (sbitmap-email.txt is a
-series reference; send the two patch files). The 8139too Config1
+series reference; send the two patch files). Two more BAR-class
+fixes are likewise **verified green end-to-end** (run 48821571666,
+12/12 legs incl. all regressions above): `plx_dma`
+(`patches/plx-dma-bar-fix.patch`, draft `report/plx-dma-email.txt` —
+baseline binds on an I/O-port BAR0 then faults on unbind in
+`__plx_dma_stop`, CR2=0x1c238; patched rejects `-ENODEV` in probe)
+and `gpio-merrifield`
+(`patches/gpio-merrifield-bar-fix.patch`, draft
+`report/gpio-merrifield-email.txt` — baseline faults in
+`mrfld_gpio_probe` on an I/O-port BAR1, CR2=0x103f6; patched
+rejects `-ENODEV` for both BARs). Duplicate checks on lore for
+both were clean (2026-12-11). The 8139too Config1
 one-line fix is patch-verified but has no guest proof (stock QEMU
 rtl8139 rev 0x20 never reaches the buggy branch — see
 `findings3/fix-8139too-harness.md`). Audit loops are recorded in
