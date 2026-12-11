@@ -1,0 +1,95 @@
+To: David Woodhouse <dwmw2@infradead.org>
+Cc: Richard Weinberger <richard@nod.at>,
+    linux-mtd@lists.infradead.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH] jffs2: handle INO_STATE_CLEARING in jffs2_do_read_inode
+
+jffs2_do_read_inode() switches on the inocache state under
+inocache_lock, but has no INO_STATE_CLEARING case, so a concurrent
+reader racing jffs2_do_clear_inode() falls into the default BUG().
+
+CLEARING is normally unreachable for a second reader: evict()
+calls evict_inode() while the dying inode is still hashed with
+I_FREEING, so iget_locked() waits in __wait_on_freeing_inode().
+It becomes reachable via iget_failed(): make_bad_inode() unhashes
+the inode before iput() drives eviction, bypassing that wait.  A
+failed first read (e.g. a symlink with csize > JFFS2_MAX_NAME_LEN
+leaving the state at READING) followed by eviction therefore
+exposes CLEARING to a concurrent iget, e.g. via open_by_handle_at()
+or via jffs2_gc_fetch_inode() from the GC thread.  Syzbot hits
+the BUG() at readinode.c:1365 in both stacks.
+
+Treat CLEARING like CHECKING/GC in jffs2_do_read_inode(): sleep on
+inocache_wq via sleep_on_spinunlock() and retry.  This is safe
+because jffs2_do_clear_inode() always leaves CLEARING via
+jffs2_set_inocache_state(..., INO_STATE_CHECKEDABSENT), which sets
+the state under inocache_lock and wakes inocache_wq, so the sleep
+cannot be lost or last forever, and the sleeper releases
+inocache_lock while waiting so the clearer can finish.  The retry
+then either claims the inocache from CHECKEDABSENT and reads the
+inode afresh, or finds it gone and fails cleanly with -ENOENT.
+The waiter holds only its own new inode; it never dereferences
+the dying inode, and jffs2_del_ino_cache() already refuses to
+free an inocache in READING or CLEARING state.
+
+Mirror the same handling in the two jffs2_garbage_collect_pass()
+switches, which also lack a CLEARING case: the CRC-check phase
+BUG()s in its default, and the main phase falls through to
+jffs2_gc_fetch_inode() -> jffs2_iget().  Group CLEARING with
+READING there, dropping alloc_sem before sleeping exactly as the
+READING case already does, and return without making progress;
+the next GC pass re-evaluates the inode in its settled state.
+Neither switch dereferences the inocache after the sleep.
+
+Testing: reproduced in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/48776777043,
+4 vCPUs): the syzbot C reproducer BUGs at
+kernel BUG at fs/jffs2/readinode.c:1365 in
+jffs2_do_read_inode on the unpatched kernel; with this patch
+repeated reproducer iterations complete with no BUG.
+checkpatch --strict: 0 errors. Harness:
+https://github.com/thisisforlearn/kproof
+
+Reported-by: syzbot+40179a6b1f86287d2848@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=40179a6b1f86287d2848
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ 2 files changed, 4 insertions(+), 1 deletions(-)
+
+ fs/jffs2/gc.c        |   2 ++
+ fs/jffs2/readinode.c |   3 ++-
+
+diff --git a/fs/jffs2/gc.c b/fs/jffs2/gc.c
+index 1b833bb..3fa07ba 100644
+--- a/fs/jffs2/gc.c
++++ b/fs/jffs2/gc.c
+@@ -209,6 +209,7 @@ int jffs2_garbage_collect_pass(struct jffs2_sb_info *c)
+ 			BUG();
+ 
+ 		case INO_STATE_READING:
++		case INO_STATE_CLEARING:
+ 			/* We need to wait for it to finish, lest we move on
+ 			   and trigger the BUG() above while we haven't yet
+ 			   finished checking all its nodes */
+@@ -395,6 +396,7 @@ int jffs2_garbage_collect_pass(struct jffs2_sb_info *c)
+ 		BUG();
+ 
+ 	case INO_STATE_READING:
++	case INO_STATE_CLEARING:
+ 		/* Someone's currently trying to read it. We must wait for
+ 		   them to finish and then go through the full iget() route
+ 		   to do the GC. However, sometimes read_inode() needs to get
+diff --git a/fs/jffs2/readinode.c b/fs/jffs2/readinode.c
+index 1caabff..70df024 100644
+--- a/fs/jffs2/readinode.c
++++ b/fs/jffs2/readinode.c
+@@ -1344,7 +1344,8 @@ int jffs2_do_read_inode(struct jffs2_sb_info *c, struct jffs2_inode_info *f,
+ 
+ 		case INO_STATE_CHECKING:
+ 		case INO_STATE_GC:
+-			/* If it's in either of these states, we need
++		case INO_STATE_CLEARING:
++			/* If it's in any of these states, we need
+ 			   to wait for whoever's got it to finish and
+ 			   put it back. */
+ 			dbg_readinode("waiting for ino #%u in state %d\n", ino, f->inocache->state);

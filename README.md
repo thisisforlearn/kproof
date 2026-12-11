@@ -88,7 +88,16 @@ end-to-end** (run 48752598298: baseline `#PF` in
 The sibling m_can_pci/dw_mmc_pci fixes are archived in
 `patches/archive/` — their probes exit before any BAR access
 on a foreign bind, so no baseline fault is reachable there.
-Audit loops are recorded in `findings/AUDIT.md`.
+Three further fixes are likewise **verified green end-to-end**
+(run 48776777043, all 8 legs pass): `sbitmap` batch/shallow
+[KUnit series], `selinux` policydb leak, and `gfs2` lf_depth
+validation, plus `jffs2` INO_STATE_CLEARING handling — patches in
+`patches/`, e-mail drafts in `report/` (sbitmap-email.txt is a
+series reference; send the two patch files). The 8139too Config1
+one-line fix is patch-verified but has no guest proof (stock QEMU
+rtl8139 rev 0x20 never reaches the buggy branch — see
+`findings3/fix-8139too-harness.md`). Audit loops are recorded in
+`findings/AUDIT.md`.
 
 An earlier candidate (an `ioat_pci_probe` I/O-port BAR0 fault) was fully
 verified in a previous run and is archived under `findings/ioat-probe.md`,

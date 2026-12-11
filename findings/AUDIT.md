@@ -18,7 +18,13 @@
   Later additions: intel-qep run `48394127917` GREEN (both legs);
   intel-ish run `48752598298` GREEN (both legs, CR2=0x1c038 in
   `ish_hw_start`); m_can/dw_mmc archived (probe preemptions, see
-  fix-wave rows in findings3/).
+  fix-wave rows in findings3/). Wave-3 runs: `48759285163`
+  (sbitmap checker KTAP-dash bug — tests themselves bit/passed),
+  `48762400504` (SELinux baseline leak PASS with kmemleak polling,
+  patched FAIL on exact-100 attempt count — serial interleave),
+  `48771580909` (sbitmap+SELinux GREEN, GFS2 leaf-locate FAIL),
+  `48776777043` (**8 legs ALL GREEN** incl. GFS2 UBSAN reproduction
+  and jffs2 CLEARING BUG reproduction, first-iteration hit).
 - Update rule: append each fix wave / audit round as it completes, with
   date and evidence paths. Do not rewrite earlier rounds; superseded
   verdicts stay visible and are marked superseded.
