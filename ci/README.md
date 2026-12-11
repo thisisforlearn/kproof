@@ -28,6 +28,8 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `sbitmap patched` | `true` | `sbitmap-batch-fix.patch sbitmap-kunit-test.patch` (fix [1/2] **then** tests [2/2] — order matters) | `expect-kunit-pass` | Every sbitmap case `ok`, no sbitmap `not ok` line anywhere; guest reaches `/init` and finishes |
 | `selinux baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-leak` | 100× `WRITE_RC=-22`, kmemleak predicted-site hits ≥ 1 **and** `hashtab_node` slab delta ≥ 50 (expect +100); guest finishes |
 | `selinux patched` | `true` | `selinux-policydb-leak-fix.patch` (fix alone) | `expect-noleak` | 100× `WRITE_RC=-22` preserved, kmemleak hits == 0 **and** slab delta == 0; guest finishes |
+| `gfs2 baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-gfs2-crash` | Guest patches `lf_depth` to 9 on its own image (`LF_AFTER=0009`), mounts ro, UBSAN `shift-out-of-bounds` at `dir.c:1569`; `ls` spins in-kernel until the guest watchdog powers off (no done marker) |
+| `gfs2 patched` | `true` | `gfs2-lfdepth-fix.patch` (fix alone) | `expect-gfs2-clean` | Same patch lands (`LF_AFTER=0009`, `MOUNT_RO_RC=0`), `ls` fails fast with EIO (`LS_RC` nonzero), guest done marker, no UBSAN shift for `dir.c` |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -98,14 +100,15 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux} × {baseline, patched}` = 4 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → initramfs → QEMU (`enforcing=0 kmemleak=on` on selinux legs) → evaluate → upload logs |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux baseline leg) |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2} × {baseline, patched}` = 6 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → initramfs → QEMU (`enforcing=0 kmemleak=on` on selinux legs) → evaluate → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2 baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
-| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked) |
+| `ci/scripts/repro-gfs2.sh` | GFS2 guest driver `/init` runs on gfs2 legs: 240 s watchdog, gunzips `/gfs2-image.gz`, creates a 120-file exhash dir, locates the `f000` leaf, verifies its header/`lf_depth`, patches one byte to 9, mounts ro and runs `timeout 20 ls -f /mnt/d`; done marker only if Phases A+B passed and ls returned (see **GFS2 lf_depth harness** below) |
+| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior) |
 | `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters. `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak>` — the KTAP signatures above and the SELinux leak gates below. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact for history; see below.) |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean>` — the KTAP signatures above, the SELinux leak gates below, and the GFS2 UBSAN/EIO gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact for history; see below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -301,6 +304,117 @@ bash ci/scripts/check-log.sh serial.log expect-leak
 # patched leg: APPLY_PATCH=true PATCH_FILES="selinux-policydb-leak-fix.patch",
 # ... rebuild, then check with expect-noleak.
 ```
+
+## GFS2 lf_depth harness
+
+Proof for `patches/gfs2-lfdepth-fix.patch` (validate `lf_depth <=
+i_depth` in `get_leaf()`, `fs/gfs2/dir.c:765`; design record
+`findings3/gfs2-fix.md`, harness record
+`findings3/fix-gfs2-harness.md`). A leaf carrying
+`lf_depth = i_depth + 1` makes `BIT(i_depth - lf_depth)` at
+`dir.c:1569` shift by `0xFFFFFFFF`: UBSAN `shift-out-of-bounds`,
+`len` truncates to 0, and readdir spins in-kernel. The fix rejects
+such leaves centrally with `gfs2_consist_inode()` + `-EIO`, so
+`ls` fails fast instead.
+
+**Image (host, gfs2 legs only):** `gfs2-utils` provides
+`mkfs.gfs2`; the workflow creates a pristine 64 MiB image with
+`mkfs.gfs2 -p lock_nolock -b 4096 -j 1 -J 8 -O`, gzips it, and
+packs it as `/gfs2-image.gz` via `IMAGE_GZ`. `-J 8` is the
+manpage-minimum journal size, pinned so the journal
+deterministically fits 64 MiB; `-O` suppresses the overwrite
+prompt. No host-side byte patching: the guest does everything.
+
+**Guest protocol (`ci/scripts/repro-gfs2.sh`, watchdog 240 s,
+identical on both legs; markers `GFS2-REPRO:`):**
+
+- **Phase A:** gunzip to `/tmp/gfs2.img`, loop-mount rw
+  (`lockproto=lock_nolock`, see below), `mkdir /mnt/d`, touch
+  `f000`..`f119` (120 > ~80 stuffed capacity ⇒ exhash,
+  `i_depth = 8`, dir size 2048 — verified via file count plus
+  `stat` size, formatted and plain), sync, umount.
+- **Phase B:** `grep -aob f000` hits are aligned down to their
+  4096-byte blocks; each candidate must verify as a leaf
+  (magic `01161970`, type 6, format 600) with sane `lf_depth`
+  bytes (`00` + `00..08` at block+24). Among valid candidates
+  (journal copies of the same leaf are also hits) the **last**
+  is used — GFS2 lays the journal before the data blocks, so
+  the live leaf is the last copy; if this heuristic is ever
+  wrong the run fails loud on both legs (baseline: no UBSAN;
+  patched: `LS_RC=0`), never a false pass. One byte is patched:
+  `printf '\011' | dd ... seek=$((block+25))` — `lf_depth` is a
+  big-endian `__be16` at offset 24, so +25 is its low byte;
+  9 = `i_depth+1`. Re-read must log `LF_AFTER=0009`.
+- **Phase C:** mount ro (`MOUNT_RO_RC=0`), drop_caches attempt,
+  `timeout 20 ls -f /mnt/d` → `LS_RC=`; done marker only if
+  Phases A+B passed and ls returned, then a guarded umount.
+  On baseline ls never returns (the timeout cannot reap a task
+  spinning in-kernel) and the guest watchdog powers off — the
+  serial UBSAN report is the baseline signature.
+
+**Mount protocol (verified in `fs/gfs2/ops_fstype.c`):** there
+is **no** `CONFIG_GFS2_FS_LOCKING_NOLOCK` symbol — nolock is
+built into GFS2 unconditionally (`fs/gfs2/Kconfig:24-25`,
+`ops_fstype.c:969-971`). The protocol is selected by the
+`lockproto=` mount option (`ops_fstype.c:1411,1452`), falling
+back to the on-disk `sb_lockproto` that `mkfs.gfs2 -p
+lock_nolock` wrote (`init_names()`, `ops_fstype.c:338-346`).
+The guest passes `lockproto=lock_nolock` explicitly; a bare
+`-o lock_nolock` token is not a defined gfs2 parameter and is
+never used. The guest loop-mounts via `losetup /dev/loop0`
+(`CONFIG_BLK_DEV_LOOP=y`, asserted), falling back to busybox
+`mount -o loop,...`.
+
+**Checker rules (`check-log.sh`):** both modes require
+`LF_BEFORE=` (sane pre-patch depth verified), `LF_AFTER=0009`,
+and `MOUNT_RO_RC=0` — a missing gate is a setup failure on
+either leg.
+
+- **`expect-gfs2-crash` (baseline) PASS:** UBSAN
+  `shift-out-of-bounds` **and** `dir.c:1569` (or a `dir_e_read`
+  frame, for line drift). Done marker not required.
+- **`expect-gfs2-clean` (patched) PASS:** `LS_RC=` present and
+  **nonzero** (fast EIO), `GFS2-REPRO: done`, no
+  `GFS2-REPRO: FAIL:` line, and no UBSAN shift report for
+  `dir.c`/`dir_e_read`. The expected `fatal: filesystem
+  consistency error ... function = get_leaf` withdraw line is
+  allowed — it is the fix working.
+
+Kernel config (asserted `=y`): `GFS2_FS`, `BLK_DEV_LOOP`,
+`UBSAN`, `UBSAN_SHIFT` (both exist in this tree,
+`lib/Kconfig.ubsan:5,89`); `UBSAN_TRAP` and
+`GFS2_FS_LOCKING_DLM` disabled. No cmdline tokens are needed
+(`run-qemu.sh` unchanged: `kproof_driver=gfs2` is emitted
+automatically for a non-empty `KPROOF_DRIVER`).
+
+Manual local run (gfs2 legs, Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=gfs2
+dd if=/dev/zero of=/tmp/gfs2.img bs=1M count=64
+mkfs.gfs2 -p lock_nolock -b 4096 -j 1 -J 8 -O /tmp/gfs2.img
+gzip -9 -c /tmp/gfs2.img > /tmp/gfs2.img.gz
+# baseline leg (no patch; MUST trigger UBSAN + spin):
+APPLY_PATCH=false PATCH_FILES="" bash ci/scripts/build-kernel.sh
+REPRO_SCRIPT=$PWD/ci/scripts/repro-gfs2.sh IMAGE_GZ=/tmp/gfs2.img.gz \
+EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir grep cat wc sync stat ls dd od tr timeout touch tail dmesg" \
+  bash ci/scripts/make-initramfs.sh
+bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-gfs2-crash
+# patched leg: APPLY_PATCH=true PATCH_FILES="gfs2-lfdepth-fix.patch",
+# ... rebuild, then check with expect-gfs2-clean.
+```
+
+**Assumptions to validate on first CI run:** (1) busybox
+`grep -aob` prints the byte offset of the match (not the line)
+and `od -An -tx1` works as used (both asserted/plausible for
+Ubuntu `busybox-static`; a wrong grep offset fails the Phase B
+header verification loudly, `LF_AFTER` never becomes 0009 on
+the live leaf, and both legs fail rather than false-pass).
+(2) The last-valid-candidate leaf heuristic (journal layout).
+(3) `mkfs.gfs2 -j 1 -J 8` on 64 MiB (manpage: `-j` default 1,
+`-J` minimum 8 MiB). (4) `UBSAN_SHIFT=y` survives
+`olddefconfig` (depends on `cc-option -fsanitize=shift`).
 
 ## History: generic PCI BAR-bind harness
 

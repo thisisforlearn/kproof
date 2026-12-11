@@ -30,7 +30,25 @@ name: kproof kernel verify
 #            cmdline enforcing=0 kmemleak=on via run-qemu.sh.
 #            See findings3/fix-selinux-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux} x {baseline, patched} = 4 jobs
+# gfs2 (driver=gfs2; patches/gfs2-lfdepth-fix.patch, the get_leaf()
+# lf_depth > i_depth validation in fs/gfs2/dir.c):
+#   baseline (NO patch): the guest creates a 120-file exhash dir on
+#            a pristine mkfs.gfs2 image, patches one byte
+#            (lf_depth low byte at leaf*4096+25, 8+1=9), mounts ro
+#            and ls spins on the UB shift (checker mode
+#            expect-gfs2-crash: UBSAN shift-out-of-bounds at
+#            dir.c:1569 + LF_AFTER=0009 + MOUNT_RO_RC=0; no done
+#            marker required -- the guest watchdog ends the spin).
+#   patched  (fix patch): same flow fails fast with EIO (checker
+#            mode expect-gfs2-clean: LS_RC nonzero + done marker +
+#            no UBSAN shift for dir.c).
+# Guest driver: ci/scripts/repro-gfs2.sh; image created host-side
+# below (gfs2 legs only) and packed via IMAGE_GZ. The kernel is
+# built with CONFIG_GFS2_FS=y + BLK_DEV_LOOP=y + UBSAN/UBSAN_SHIFT=y
+# (lock_nolock is built into GFS2; there is no separate symbol).
+# See findings3/fix-gfs2-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2} x {baseline, patched} = 6 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
@@ -117,6 +135,21 @@ jobs:
             apply_patch: true
             build_apply_patch: "true"
             patch_files: "selinux-policydb-leak-fix.patch"
+          # driver=gfs2, two legs (no test patch exists; the guest
+          # image patch + UBSAN/ls-rc oracles are the proof).
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-gfs2-crash
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=gfs2 fix alone -> expect-gfs2-clean
+          - driver: gfs2
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+          - driver: gfs2
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "gfs2-lfdepth-fix.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -219,7 +252,9 @@ jobs:
           # test patch alone), the selinux baseline leg is "false"
           # with an empty PATCH_FILES (applies nothing, no
           # zero-patch guard trip), the selinux patched leg is
-          # "true" with the fix patch. matrix.apply_patch above is
+          # "true" with the fix patch; the gfs2 legs follow the
+          # selinux shape (baseline "false"/empty, patched "true"
+          # with gfs2-lfdepth-fix.patch alone). matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
           # ordered list build-kernel.sh applies.
@@ -246,6 +281,30 @@ jobs:
           # by the sized [65] array and pass HEX16-only checks.
           "$RUNNER_TEMP/selinux_trigger" 2>&1 | grep -q 'PAYLOAD-SUM16=0661'
 
+      # GFS2 filesystem image (gfs2 legs only): a pristine 64MiB
+      # lock_nolock image, gzipped for packing as /gfs2-image.gz.
+      # The guest creates the exhash directory on it natively and
+      # patches the leaf byte itself (ci/scripts/repro-gfs2.sh), so
+      # this step only needs a valid empty filesystem. Flags
+      # (mkfs.gfs2 manpage, gfs2-utils): -p lock_nolock writes the
+      # single-node protocol into the superblock (mounts also pass
+      # lockproto=lock_nolock explicitly); -b 4096 pins sb_bsize
+      # (the guest parser asserts 4096-byte blocks); -j 1 is one
+      # journal (the manpage default, pinned anyway); -J 8 is the
+      # manpage minimum journal size (8MiB), pinned so the journal
+      # deterministically fits a 64MiB image instead of relying on
+      # mkfs's proportion heuristic; -O suppresses the overwrite
+      # confirmation prompt (the file was just created by dd).
+      - name: Create GFS2 image
+        if: ${{ matrix.driver == 'gfs2' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gfs2-utils
+          dd if=/dev/zero of="$RUNNER_TEMP/gfs2.img" bs=1M count=64
+          mkfs.gfs2 -p lock_nolock -b 4096 -j 1 -J 8 -O "$RUNNER_TEMP/gfs2.img"
+          gzip -9 -c "$RUNNER_TEMP/gfs2.img" > "$RUNNER_TEMP/gfs2.img.gz"
+          ls -l "$RUNNER_TEMP/gfs2.img" "$RUNNER_TEMP/gfs2.img.gz"
+
       - name: Build initramfs
         env:
           JOB_DRIVER: ${{ matrix.driver }}
@@ -259,6 +318,14 @@ jobs:
             REPRO_BINARY="$RUNNER_TEMP/selinux_trigger" \
             REPRO_BINARY_DEST="selinux_trigger" \
             EXTRA_REQUIRED_APPLETS="mkdir grep cat wc sync" \
+              bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "gfs2" ]; then
+            # Guest driver + packed gfs2 image (/gfs2-image.gz);
+            # applets asserted are exactly what repro-gfs2.sh
+            # invokes (od reads the leaf header bytes guest-side).
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-gfs2.sh" \
+            IMAGE_GZ="$RUNNER_TEMP/gfs2.img.gz" \
+            EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir grep cat wc sync stat ls dd od tr timeout touch tail dmesg" \
               bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
@@ -302,6 +369,12 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-noleak
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-leak
+            fi
+          elif [ "$JOB_DRIVER" = "gfs2" ]; then
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-gfs2-clean
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-gfs2-crash
             fi
           elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass

@@ -2,16 +2,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
-# m_can_pci, sbitmap, dw_mmc_pci, selinux; see ci/README.md). The current
-# workflow matrix is sbitmap (KUnit, two-leg) plus selinux (kmemleak/
-# slabinfo, two-leg); the BAR-bind cases are kept for history and are
-# not referenced by the workflow.
+# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2; see ci/README.md). The
+# current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
+# slabinfo, two-leg) and gfs2 (UBSAN lf_depth, two-leg); the BAR-bind
+# cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux (selects
-#                     the config symbols forced =y below; fail-loud otherwise)
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2
+#                     (selects the config symbols forced =y below;
+#                     fail-loud otherwise)
 #
 # Only the bzImage is built. The guest loads no modules (everything the
 # repro path needs is built-in, see below), so no module-install or
@@ -51,12 +52,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2)" >&2
         exit 1
         ;;
 esac
@@ -153,6 +154,24 @@ CONFIG="$BUILD_DIR/.config"
 #     drives manual clear/scan rounds. SECURITYFS (security/Kconfig:
 #     91-97) is forced as in the report's fragment (the load node
 #     itself is selinuxfs, not securityfs). PROC_FS gives slabinfo.
+#   gfs2: GFS2_FS (fs/gfs2/Kconfig:2-8, tristate) forced =y. There is
+#     NO CONFIG_GFS2_FS_LOCKING_NOLOCK symbol in this tree: the
+#     "nolock" lock module is built into GFS2 by default
+#     (fs/gfs2/Kconfig:24-25) and fs/gfs2/ops_fstype.c:969-971 selects
+#     nolock_ops unconditionally for proto "lock_nolock"; the only
+#     optional locking symbol is GFS2_FS_LOCKING_DLM (bool, :27-30),
+#     disabled here so lock_dlm/DLM is never selected. Mount-time
+#     protocol is the `lockproto=` mount option
+#     (fsparam_string "lockproto", ops_fstype.c:1411,1452-1453),
+#     falling back to the on-disk sb_lockproto written by
+#     `mkfs.gfs2 -p lock_nolock` (init_names(), ops_fstype.c:338-346).
+#     BLK_DEV_LOOP (drivers/block/Kconfig:144-145, tristate) forced =y
+#     so the guest loop-mounts the packed filesystem image file.
+#     UBSAN + UBSAN_SHIFT (lib/Kconfig.ubsan:5,89-91; SHIFT depends on
+#     cc-option -fsanitize=shift) forced =y and asserted: the
+#     baseline signature is the `shift-out-of-bounds` report at
+#     fs/gfs2/dir.c:1569. UBSAN_TRAP is disabled so the report is the
+#     verbose runtime-error form the checker greps.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -228,6 +247,20 @@ case "$KPROOF_DRIVER" in
             -d SECURITY_SELINUX_BOOTPARAM \
             --set-val DEBUG_KMEMLEAK_MEM_POOL_SIZE 100000
         ASSERT_SYMBOLS="CONFIG_SECURITY CONFIG_SECURITY_NETWORK CONFIG_SECURITY_SELINUX CONFIG_SECURITY_SELINUX_DEVELOP CONFIG_SECURITYFS CONFIG_DEBUG_KERNEL CONFIG_DEBUG_KMEMLEAK CONFIG_DEBUG_FS CONFIG_SLUB_DEBUG"
+        ;;
+    gfs2)
+        # Built-in only (=y, never =m): the guest loads no modules and
+        # loop-mounts a plain image file. lock_nolock needs no separate
+        # symbol (see the chain comment above); GFS2_FS_LOCKING_DLM is
+        # explicitly disabled so the DLM protocol can never be picked.
+        scripts/config --file "$CONFIG" \
+            -e GFS2_FS \
+            -e BLK_DEV_LOOP \
+            -e UBSAN \
+            -e UBSAN_SHIFT \
+            -d UBSAN_TRAP \
+            -d GFS2_FS_LOCKING_DLM
+        ASSERT_SYMBOLS="CONFIG_GFS2_FS CONFIG_BLK_DEV_LOOP CONFIG_UBSAN CONFIG_UBSAN_SHIFT"
         ;;
 esac
 

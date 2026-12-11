@@ -9,7 +9,10 @@
 # the guest reached /init and powers off. The selinux guest driver
 # (REPRO_SCRIPT=repro-selinux-leak.sh) instead runs the static C
 # trigger packed from REPRO_BINARY (below) and drives the
-# kmemleak/slabinfo protocol itself.
+# kmemleak/slabinfo protocol itself. The gfs2 guest driver
+# (REPRO_SCRIPT=repro-gfs2.sh) instead unpacks the filesystem image
+# packed from IMAGE_GZ (below), creates/patches the on-disk leaf
+# structure itself, and triggers the readdir path with a plain ls.
 # No kernel modules are packed: the build installs no
 # modules into the staging tree and everything is built into the
 # kernel (see build-kernel.sh; the KUnit test CONFIG_SBITMAP_KUNIT_TEST
@@ -37,6 +40,12 @@
 #                     guest driver uses, asserted against the
 #                     busybox applet list in addition to the default
 #                     set (selinux leg: "mkdir grep cat wc sync")
+#   IMAGE_GZ          - optional gzipped filesystem image to pack
+#                     verbatim as /gfs2-image.gz (gfs2 leg: a
+#                     `mkfs.gfs2 -p lock_nolock` image, gzipped in the
+#                     workflow; the guest gunzips it to /tmp). Pure
+#                     data: no ldd/static check (unlike REPRO_BINARY).
+#                     Unset/empty packs nothing (existing behavior).
 set -euo pipefail
 
 : "${INITRAMFS_DIR:?INITRAMFS_DIR must be set}"
@@ -44,6 +53,7 @@ INITRAMFS_IMAGE="${INITRAMFS_IMAGE:-${INITRAMFS_DIR%/}.cpio.gz}"
 REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-sbitmap-kunit.sh}"
 REPRO_BINARY="${REPRO_BINARY:-}"
 REPRO_BINARY_DEST="${REPRO_BINARY_DEST:-selinux_trigger}"
+IMAGE_GZ="${IMAGE_GZ:-}"
 EXTRA_REQUIRED_APPLETS="${EXTRA_REQUIRED_APPLETS:-}"
 BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
 
@@ -170,7 +180,7 @@ for applet in \
     modprobe insmod rmmod lsmod dmesg ls printf cut head tail sort uniq wc \
     expr test true false date chmod uname readlink basename dirname awk tr \
     find xargs timeout kill dd env setsid ps sync rm \
-    gunzip losetup cp stat touch rmdir
+    gunzip losetup cp stat touch rmdir od
 do
     ln -sf busybox "$INITRAMFS_DIR/bin/$applet"
 done
@@ -187,6 +197,16 @@ if [ -n "$REPRO_BINARY" ]; then
     cp "$REPRO_BINARY" "$INITRAMFS_DIR/$REPRO_BINARY_DEST"
     chmod 0755 "$INITRAMFS_DIR/$REPRO_BINARY_DEST"
     echo "Packed guest helper $REPRO_BINARY as /$REPRO_BINARY_DEST"
+fi
+
+if [ -n "$IMAGE_GZ" ]; then
+    if [ ! -f "$IMAGE_GZ" ]; then
+        echo "::error::$IMAGE_GZ not found (create the gfs2 image with mkfs.gfs2 and gzip -9 it first; see the workflow gfs2 image step)" >&2
+        exit 1
+    fi
+    cp "$IMAGE_GZ" "$INITRAMFS_DIR/gfs2-image.gz"
+    chmod 0644 "$INITRAMFS_DIR/gfs2-image.gz"
+    echo "Packed filesystem image $IMAGE_GZ as /gfs2-image.gz"
 fi
 
 cat > "$INITRAMFS_DIR/init" <<EOF

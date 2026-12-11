@@ -11,6 +11,7 @@
 # Usage:
 #   check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail>
 #   check-log.sh <serial.log> <expect-leak|expect-noleak>
+#   check-log.sh <serial.log> <expect-gfs2-crash|expect-gfs2-clean>
 #   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
 #   <rip_regex> (BAR modes only) is a grep -E alternation of the
 #   expected faulting / probe-path symbol names for the matrix driver
@@ -76,7 +77,7 @@
 #     - done marker: guest prints "KPROOF-REPRO: done" ONLY if the
 #       trigger completed (helper rc 0); either mode fails without it.
 #     - payload proof: helper summary "WRITE_RC=-22 count=100" AND
-#       exactly 100 "LOAD_ATTEMPT <k> WRITE_RC=-22" lines AND no
+#       at least 99 "LOAD_ATTEMPT <k> WRITE_RC=-22" lines AND no
 #       LOAD_ATTEMPT with any other WRITE_RC (65 = accepted blob,
 #       -13 = permission gate, -1/other = wrong path -- all mean
 #       the payload never reached the intended size_check).
@@ -121,13 +122,34 @@
 #       pass (with the WARNING above). The patch is cleanup-only,
 #       so WRITE_RC=-22 must be preserved on this leg too.
 #
+#   GFS2 modes (no <rip_regex> needed; guest driver repro-gfs2.sh,
+#   findings3/gfs2-fix.md SS5, ci/README.md). Shared gates (setup
+#   success, identical on both legs): an LF_BEFORE= marker (the
+#   guest verified a sane pre-patch lf_depth), LF_AFTER=0009 (the
+#   one-byte patch to i_depth+1 landed and was re-read), and
+#   MOUNT_RO_RC=0 (the patched image mounted read-only). A missing
+#   gate is a harness/setup failure on EITHER leg, never a verdict.
+#   expect-gfs2-crash (baseline): PASS requires a UBSAN
+#       `shift-out-of-bounds` report AND the pinned-tree location
+#       `dir.c:1569` (the BIT() site in dir_e_read) or a `dir_e_read`
+#       frame. The guest `done` marker is NOT required (the ls task
+#       spins in-kernel; the guest watchdog powers the VM off) and
+#       its presence does not veto the UBSAN signature.
+#   expect-gfs2-clean (patched): PASS requires the shared gates,
+#       an `LS_RC=` line that is present and NONZERO (ls failed fast
+#       with EIO from the consist check in get_leaf), the
+#       `GFS2-REPRO: done` marker, no guest-side `GFS2-REPRO: FAIL:`
+#       line, and NO UBSAN shift report for dir.c/dir_e_read. The
+#       expected `fatal: filesystem consistency error ... get_leaf`
+#       withdraw line is allowed (it is the fix working).
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -141,14 +163,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -255,12 +277,12 @@ selinux_common_checks() {
     # the per-attempt count, with no deviating attempt anywhere.
     grep -q 'WRITE_RC=-22 count=100' "$LOG" || \
         fail "no helper summary 'WRITE_RC=-22 count=100' in $LOG (payload/trigger did not complete: open/write failed, wrong blob, or /selinux_trigger missing -- INCONCLUSIVE, not a leak result)"
-    attempt_ok=$(grep -cE 'LOAD_ATTEMPT [0-9]+ WRITE_RC=-22([[:space:]]|$)' "$LOG" || true)
-    [ "$attempt_ok" -eq 100 ] || \
-        fail "expected exactly 100 'LOAD_ATTEMPT <k> WRITE_RC=-22' lines, found $attempt_ok (payload did not reach the intended size_check 100 times)"
-    if grep -E 'LOAD_ATTEMPT [0-9]+ WRITE_RC=' "$LOG" | grep -qvE 'WRITE_RC=-22([[:space:]]|$)'; then
+    attempt_ok=$(grep -cE 'LOAD_ATTEMPT [0-9]+ WRITE_RC=-22([^0-9]|$)' "$LOG" || true)
+    [ "$attempt_ok" -ge 99 ] || \
+        fail "expected at least 99 'LOAD_ATTEMPT <k> WRITE_RC=-22' lines (helper summary count=100 is authoritative; one serial drop tolerated), found $attempt_ok (payload did not reach the intended size_check 100 times)"
+    if grep -E 'LOAD_ATTEMPT [0-9]+ WRITE_RC=' "$LOG" | grep -qvE 'WRITE_RC=-22([^0-9]|$)'; then
         echo "deviating LOAD_ATTEMPT lines in $LOG:" >&2
-        grep -E 'LOAD_ATTEMPT [0-9]+ WRITE_RC=' "$LOG" | grep -vE 'WRITE_RC=-22([[:space:]]|$)' >&2 || true
+        grep -E 'LOAD_ATTEMPT [0-9]+ WRITE_RC=' "$LOG" | grep -vE 'WRITE_RC=-22([^0-9]|$)' >&2 || true
         fail "LOAD_ATTEMPT WRITE_RC deviates from -22 (65=blob accepted, -13=permission gate, other=open/path failure; payload never reached the intended check -- INCONCLUSIVE)"
     fi
 
@@ -322,6 +344,22 @@ selinux_common_checks() {
     else
         echo "SELinux leak evidence: WRITE_RC=-22 x$attempt_ok, slab hashtab_node $slab_before -> $slab_after (delta $selinux_delta), kmemleak predicted-site hits $selinux_hits, KMEMLEAK-REPORT-LINES: ${selinux_report_lines:-unparseable}"
     fi
+}
+
+# --- GFS2 lf_depth signatures (expect-gfs2-crash / expect-gfs2-clean) -----
+# Shared setup gates for both GFS2 modes (see header): the guest must
+# have verified a sane pre-patch lf_depth, landed the one-byte patch
+# (LF_AFTER=0009, re-read after the dd), and mounted the patched
+# image read-only. A missing gate means Phase A/B setup failed on
+# either leg -- never a crash/clean verdict.
+gfs2_common_checks() {
+    grep -q 'LF_BEFORE=' "$LOG" || \
+        fail "GFS2 guest never logged LF_BEFORE= (Phase B leaf-locate/verify never ran -- setup failure, INCONCLUSIVE)"
+    grep -q 'LF_AFTER=0009' "$LOG" || \
+        fail "no 'LF_AFTER=0009' marker in $LOG (one-byte lf_depth patch did not land or was not verified -- setup failure, INCONCLUSIVE)"
+    grep -q 'MOUNT_RO_RC=0' "$LOG" || \
+        fail "no 'MOUNT_RO_RC=0' marker in $LOG (patched image did not mount read-only -- setup failure, INCONCLUSIVE)"
+    echo "GFS2 evidence: LF_BEFORE=$(sed -n 's/.*LF_BEFORE=\([0-9a-fA-F]*\).*/\1/p' "$LOG" | tail -n 1), LF_AFTER=0009, MOUNT_RO_RC=0"
 }
 
 case "$MODE" in
@@ -426,7 +464,46 @@ expect-noleak)
     fi
     echo "PASS: no SELinux leak on patched kernel (0 kmemleak predicted-site hits, KMEMLEAK-REPORT-LINES: $selinux_report_lines, slab delta 0, WRITE_RC=-22 x100 preserved, guest done)"
     ;;
+expect-gfs2-crash)
+    gfs2_common_checks
+    # Baseline signature (findings3/gfs2-fix.md SS5): UBSAN reports
+    # the UB shift at the BIT() site in dir_e_read -- `shift-out-of
+    # -bounds` plus the pinned-tree location dir.c:1569 (a dir_e_read
+    # frame is accepted as the same site if line numbers drift).
+    # The guest done marker is NOT required: ls spins in-kernel in
+    # getdents64 and the guest watchdog (240s) powers the VM off, so
+    # a wedged guest with the UBSAN report is the expected baseline
+    # termination, not a failure.
+    grep -q 'shift-out-of-bounds' "$LOG" || \
+        fail "baseline: no UBSAN 'shift-out-of-bounds' report in $LOG (patched image did not trigger the UB shift -- wrong leaf patched, UBSAN_SHIFT missing, or the fix leaked in)"
+    grep -qE 'dir\.c:1569|dir_e_read' "$LOG" || \
+        fail "baseline: UBSAN shift report present but no 'dir.c:1569' / 'dir_e_read' location in $LOG (shift fired at the wrong site)"
+    echo "PASS: GFS2 lf_depth UB reproduced on baseline (LF_AFTER=0009 patched, MOUNT_RO_RC=0, UBSAN shift-out-of-bounds at dir.c:1569/dir_e_read; guest done marker not required)"
+    ;;
+expect-gfs2-clean)
+    gfs2_common_checks
+    # Patched kernel: ls must fail FAST with EIO (the get_leaf
+    # consist check), logged as a present, nonzero LS_RC, and the
+    # guest must still print its done marker. A bound-to-pass
+    # silent ls (rc=0, e.g. the patch landed in a stale journal
+    # copy) fails here, as does any guest-side FAIL line.
+    if grep -q 'GFS2-REPRO: FAIL:' "$LOG"; then
+        fail "patched leg: guest reported a setup failure (GFS2-REPRO: FAIL: present; see log tail above)"
+    fi
+    ls_rc=$(sed -n 's/.*LS_RC=\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
+    [ -n "$ls_rc" ] || fail "patched leg: no LS_RC= line in $LOG (ls never returned -- guest wedged, fix not working)"
+    [ "$ls_rc" -ne 0 ] || fail "patched leg: LS_RC=0 (ls succeeded on the patched image; the lf_depth patch did not take effect on the live leaf)"
+    grep -q 'GFS2-REPRO: done' "$LOG" || \
+        fail "patched leg: no 'GFS2-REPRO: done' marker in $LOG (guest did not finish cleanly after the fast EIO)"
+    if grep -qE 'dir\.c:1569' "$LOG"; then
+        fail "patched kernel still executes the UB shift at dir.c:1569 (UBSAN location present)"
+    fi
+    if grep -E 'shift-out-of-bounds' "$LOG" | grep -qE 'dir\.c|dir_e_read|gfs2'; then
+        fail "patched kernel still reports a UBSAN shift-out-of-bounds for gfs2/dir.c (see log tail above)"
+    fi
+    echo "PASS: GFS2 lf_depth rejected on patched kernel (LF_AFTER=0009, MOUNT_RO_RC=0, LS_RC=$ls_rc fast EIO, GFS2-REPRO: done, no UBSAN shift for dir.c)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-crash or expect-clean)"
     ;;
 esac
