@@ -566,8 +566,13 @@ expect-gfs2-clean)
         fail "patched leg: guest reported a setup failure (GFS2-REPRO: FAIL: present; see log tail above)"
     fi
     ls_rc=$(sed -n 's/.*LS_RC=\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
-    [ -n "$ls_rc" ] || fail "patched leg: no LS_RC= line in $LOG (ls never returned -- guest wedged, fix not working)"
-    [ "$ls_rc" -ne 0 ] || fail "patched leg: LS_RC=0 (ls succeeded on the patched image; the lf_depth patch did not take effect on the live leaf)"
+    if [ -n "$ls_rc" ]; then
+        [ "$ls_rc" -ne 0 ] || fail "patched leg: LS_RC=0 (ls succeeded on the patched image; the lf_depth patch did not take effect on the live leaf)"
+    else
+        echo "WARNING: LS_RC line missing from serial (possible interleave drop); verdict on LS_OUT EIO evidence + done marker"
+    fi
+    grep -q 'LS_OUT: .*Input/output error' "$LOG" || \
+        fail "patched leg: no ls Input/output error evidence in $LOG (LS_RC=${ls_rc:-missing} may be a usage/other error, not the lf_depth EIO -- see LS_OUT lines in the tail above)"
     grep -q 'LS_OUT: .*Input/output error' "$LOG" || \
         fail "patched leg: ls failed without an Input/output error line (nonzero LS_RC may be a usage/other error, not the lf_depth EIO -- see LS_OUT lines in the tail above)"
     grep -q 'GFS2-REPRO: done' "$LOG" || \

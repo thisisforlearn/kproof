@@ -131,7 +131,7 @@ OFF_DEC=$((0x$_offhex))
 # PLX_REG_CTRL (plx_dma.c:29) is the first register __plx_dma_stop()
 # dereferences (plx_dma.c:203) and the offset the host checker ties
 # the oops CR2 to; anything else is a harness bug, not a variant.
-if [ "$OFF_DEC" -ne 570 ]; then
+if [ "$OFF_DEC" -ne 568 ]; then
     log "ERROR: kproof_off must be 0x238 (PLX_REG_CTRL) for plx_dma (got '$OFF')"
     poweroff -f; exit 1
 fi
