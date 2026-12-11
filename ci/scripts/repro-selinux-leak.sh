@@ -17,18 +17,32 @@
 #      checker only counts blocks matching the predicted backtrace)
 #   3. slabinfo baseline: SLAB-BEFORE from /proc/slabinfo
 #      (hashtab_node active_objs; +100 expected on baseline, +0
-#      patched, because exactly one hashtab_node leaks per attempt)
+#      patched, because exactly one hashtab_node leaks per attempt),
+#      bracketed by SLABINFO-DIAG diagnostics (ls -l, grep -i hashtab,
+#      head -3) so a missing/unmatched cache line is diagnosable from
+#      the serial log instead of a bare MISSING (CI run 48759285163:
+#      both legs printed SLAB-BEFORE/AFTER: MISSING even after 100
+#      triggers -- name/format/availability of the cache line was
+#      indistinguishable from those markers alone)
 #   4. /selinux_trigger: 100 x single 65-byte write() to
 #      /sys/fs/selinux/load, fresh open each time; every write must
 #      return -22 (EINVAL) on BOTH legs
-#   5. sync + sleep, then two `echo scan` rounds (each followed by
-#      a sleep): kmemleak's conservative scan can miss orphans
-#      while the just-freed newpolicy slot still looks like a
-#      pointer; repeated scans after repeated reallocation are the
-#      mitigation (report §3.3)
+#   5. sync, then kmemleak polling: up to 18 rounds of
+#      `echo scan` + sleep 5 + line count (~90s of sleeps; each
+#      KMEMLEAK-POLL round is logged), breaking early once the
+#      report is non-empty. Kmemleak's conservative scan can miss
+#      orphans while the just-freed newpolicy slot still looks like
+#      a pointer, and under TCG emulation a scan (a full + confirm
+#      pass under scan_mutex, contending with the auto-scan thread)
+#      may not have reported within the old fixed 2s x2 sleeps --
+#      CI run 48759285163 showed KMEMLEAK-REPORT-LINES: 0 on the
+#      baseline leg despite a perfect trigger. On the patched leg
+#      the count stays 0 and the full poll budget runs before the
+#      dump; that 0-after-real-scans is the expect-noleak evidence.
 #   6. dump the full kmemleak report between KMEMLEAK-BEGIN/END
 #      markers (plus a filtered smoke-grep section and the total
-#      line count), then the SLAB-AFTER snapshot
+#      line count), then the SLAB-AFTER snapshot (same grep -i
+#      diagnostics as step 3)
 #   7. "KPROOF-REPRO: done" ONLY if the trigger completed all 100
 #      writes with WRITE_RC=-22 (helper rc == 0); any other outcome
 #      logs the failure and powers off without the done marker, so
@@ -44,12 +58,23 @@
 # repro-sbitmap-kunit.sh, so a failed mount cannot take the driver
 # down before it logs and powers off. Busybox applets used beyond
 # shell builtins: sh mount mkdir grep cat wc sync sleep poweroff
-# printf (asserted host-side by make-initramfs.sh via
-# EXTRA_REQUIRED_APPLETS for this leg).
+# printf, plus ls and head for the slabinfo diagnostics in step 3
+# (asserted host-side by make-initramfs.sh via EXTRA_REQUIRED_APPLETS
+# for this leg; ls/head are also in its symlink superset).
+#
+# Watchdog budget (480s; host QEMU_TIMEOUT=900 in the workflow
+# covers boot plus this): mounts + setup asserts a few seconds,
+# slab diagnostics sub-second each in guest time (a few full
+# /proc/slabinfo generations), trigger ~10s at native speed (allow
+# generously under TCG), kmemleak polling up to ~90s of sleeps
+# (18 x 5s) plus the synchronous scan time inside each `echo scan`,
+# and the serial dumps at the end (a baseline report is thousands
+# of lines under TCG). The old 240s watchdog left too little
+# margin once polling replaced the fixed 2s x2 sleeps.
 set -u
 
 export PATH=/bin
-WATCHDOG_SECS=240
+WATCHDOG_SECS=480
 MARK="KPROOF-REPRO:"
 
 log() { printf '%s %s\n' "$MARK" "$*"; }
@@ -101,6 +126,32 @@ if ! echo clear > /sys/kernel/debug/kmemleak 2>/dev/null; then
 fi
 
 # --- slabinfo baseline -------------------------------------------------------
+# Diagnostics first (step 3 header): if the exact-name grep below
+# finds nothing, these lines say whether /proc/slabinfo exists at
+# all (ls -l; also captures the error text), what matching
+# lines look like case-insensitively (grep -i hashtab), and what
+# the file header/first caches look like (head -3). All failures
+# are logged and non-fatal (no set -e).
+log "SLABINFO-DIAG-BEFORE-BEGIN"
+slab_ls=$(ls -l /proc/slabinfo 2>&1 || true)
+log "SLABINFO-LS: $slab_ls"
+slab_hashtab=$(grep -i hashtab /proc/slabinfo 2>/dev/null || true)
+if [ -n "$slab_hashtab" ]; then
+    printf '%s\n' "$slab_hashtab" | while IFS= read -r slab_hit; do
+        log "SLABINFO-HASHTAB: $slab_hit"
+    done
+else
+    log "SLABINFO-HASHTAB: (no matching lines)"
+fi
+slab_head=$(head -3 /proc/slabinfo 2>/dev/null || true)
+if [ -n "$slab_head" ]; then
+    printf '%s\n' "$slab_head" | while IFS= read -r slab_line; do
+        log "SLABINFO-HEAD: $slab_line"
+    done
+else
+    log "SLABINFO-HEAD: (unavailable)"
+fi
+log "SLABINFO-DIAG-BEFORE-END"
 slab_before=$(grep '^hashtab_node ' /proc/slabinfo 2>/dev/null || true)
 if [ -n "$slab_before" ]; then
     log "SLAB-BEFORE: $slab_before"
@@ -113,17 +164,42 @@ fi
 trigger_rc=$?
 log "TRIGGER_RC=$trigger_rc"
 
-# --- kmemleak scans (two rounds; report §3.3/§4.2) --------------------------
+# --- kmemleak polling (report §3.3/§4.2; see header step 5) -----------------
+# Up to 18 rounds (~90s of sleeps): one synchronous `echo scan`,
+# sleep 5, count report lines, break as soon as the count is > 0
+# (baseline leaks appear; further scans only re-report). On the
+# patched leg the count stays 0, the full budget runs, and the
+# dump below then shows the empty report -- that is what lets
+# expect-noleak distinguish "scanned, nothing leaked" from the old
+# fixed two 2s sleeps, which under TCG could read the report
+# before any scan had confirmed a leak (CI run 48759285163:
+# KMEMLEAK-REPORT-LINES: 0 on BOTH legs). Each round is logged as
+# KMEMLEAK-POLL: try=N lines=M (M may be a non-number if wc itself
+# failed; the final KMEMLEAK-REPORT-LINES line below re-counts).
 sync 2>/dev/null || true
-sleep 2
-if ! echo scan > /sys/kernel/debug/kmemleak 2>/dev/null; then
-    log "kmemleak scan (round 1) failed"
-fi
-sleep 2
-if ! echo scan > /sys/kernel/debug/kmemleak 2>/dev/null; then
-    log "kmemleak scan (round 2) failed"
-fi
-sleep 2
+poll_try=0
+kmem_lines=0
+while [ "$poll_try" -lt 18 ]; do
+    poll_try=$((poll_try + 1))
+    if ! echo scan > /sys/kernel/debug/kmemleak 2>/dev/null; then
+        log "kmemleak poll scan failed (try=$poll_try)"
+    fi
+    sleep 5
+    kmem_lines=$(wc -l < /sys/kernel/debug/kmemleak 2>/dev/null || printf 'MISSING')
+    # busybox wc prints a bare count; strip any leading blanks so
+    # the numeric test below works with either wc flavour.
+    while :; do
+        case "$kmem_lines" in
+            ' '*) kmem_lines=${kmem_lines#?} ;;
+            *) break ;;
+        esac
+    done
+    log "KMEMLEAK-POLL: try=$poll_try lines=$kmem_lines"
+    case "$kmem_lines" in
+        ''|*[!0-9]*) ;;
+        *) [ "$kmem_lines" -gt 0 ] && break ;;
+    esac
+done
 
 # --- kmemleak dump ------------------------------------------------------------
 kmem_lines=$(wc -l < /sys/kernel/debug/kmemleak 2>/dev/null || echo MISSING)
@@ -140,6 +216,19 @@ cat /sys/kernel/debug/kmemleak 2>/dev/null || log "kmemleak cat failed"
 log "KMEMLEAK-END"
 
 # --- slabinfo after -----------------------------------------------------------
+# Same case-insensitive hashtab grep as the baseline, so a cache
+# line that appears (or changes name/format) across the trigger is
+# visible even when the exact '^hashtab_node ' marker grep misses.
+log "SLABINFO-DIAG-AFTER-BEGIN"
+slab_hashtab=$(grep -i hashtab /proc/slabinfo 2>/dev/null || true)
+if [ -n "$slab_hashtab" ]; then
+    printf '%s\n' "$slab_hashtab" | while IFS= read -r slab_hit; do
+        log "SLABINFO-HASHTAB: $slab_hit"
+    done
+else
+    log "SLABINFO-HASHTAB: (no matching lines)"
+fi
+log "SLABINFO-DIAG-AFTER-END"
 slab_after=$(grep '^hashtab_node ' /proc/slabinfo 2>/dev/null || true)
 if [ -n "$slab_after" ]; then
     log "SLAB-AFTER: $slab_after"

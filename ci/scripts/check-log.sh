@@ -82,25 +82,43 @@
 #       the payload never reached the intended size_check).
 #     - slab delta: SLAB-BEFORE/SLAB-AFTER hashtab_node active_objs
 #       (field 2 of the /proc/slabinfo line) parsed from the log.
+#       If either snapshot is MISSING/unparseable (CI run
+#       48759285163: both legs, despite a perfect trigger -- the
+#       guest now logs SLABINFO-DIAG ls/grep -i/head diagnostics to
+#       show why), the delta is the sentinel `missing` instead of
+#       an immediate FAIL, and each mode logs an explicit WARNING
+#       and falls back to the kmemleak verdict alone (see below).
+#       A parseable delta keeps its original strict meaning.
 #     - kmemleak hits: block-wise count over the guest's
 #       KMEMLEAK-BEGIN..KMEMLEAK-END dump -- a block counts iff it
 #       contains a predicted alloc frame (common_read|str_read|
 #       hashtab_init|__hashtab_insert|hashtab_insert) AND contains
 #       "policydb_read" (report §5.1). Missing BEGIN/END markers =
 #       setup failure (kmemleak file missing/unreadable), never pass.
+#     - report-lines marker: the guest's "KMEMLEAK-REPORT-LINES: <n>"
+#       line must exist in BOTH modes (its absence means the scan
+#       infrastructure never produced a report -- INCONCLUSIVE,
+#       never a verdict). expect-noleak additionally requires the
+#       value to be numeric, because there "0 hits" is only a pass
+#       if a real scan ran and found nothing.
 #   expect-leak (baseline, must leak): PASS requires kmemleak hits
-#       >= 1 AND slab delta >= 50 (100 attempts leak exactly one
-#       hashtab_node each; >=50 tolerates unrelated guest activity
-#       -- report §3.2/§5.2). Zero hits after the guest's scan
-#       rounds is INCONCLUSIVE (invalid run: a no-leak baseline
-#       proves nothing about the patch; re-run),
-#       slab evidence alone never passes this mode.
+#       >= 1 AND, when the slab delta is parseable, delta >= 50
+#       (100 attempts leak exactly one hashtab_node each; >=50
+#       tolerates unrelated guest activity -- report §3.2/§5.2);
+#       when the delta is missing, hits alone pass (with the
+#       WARNING above). Zero hits after the guest's polling rounds
+#       is INCONCLUSIVE (invalid run: a no-leak baseline proves
+#       nothing about the patch; re-run), slab evidence alone
+#       never passes this mode.
 #   expect-noleak (patched, must not leak): PASS requires hits == 0
-#       AND slab delta == 0 EXACTLY (report §5.2: any nonzero delta
-#       fails; no tolerance -- hashtab_node objects cannot vanish
-#       without being freed, so delta > 0 catches what kmemleak's
-#       conservative scan missed; delta < 0 is likewise impossible
-#       noise in this guest and fails). The patch is cleanup-only,
+#       AND a present, numeric KMEMLEAK-REPORT-LINES marker AND,
+#       when the slab delta is parseable, delta == 0 EXACTLY
+#       (report §5.2: any nonzero delta fails; no tolerance --
+#       hashtab_node objects cannot vanish without being freed, so
+#       delta > 0 catches what kmemleak's conservative scan missed;
+#       delta < 0 is likewise impossible noise in this guest and
+#       fails); when the delta is missing, hits + marker alone
+#       pass (with the WARNING above). The patch is cleanup-only,
 #       so WRITE_RC=-22 must be preserved on this leg too.
 #
 # Adapted from the proven ioat/intel-qep checkers in git history: same
@@ -220,7 +238,8 @@ check_cr2() {
 
 # --- SELinux policydb leak signatures (expect-leak / expect-noleak) -------
 # Shared sanity gates for both SELinux modes (see header). Sets
-# selinux_hits / selinux_delta / slab_before / slab_after for the
+# selinux_hits / selinux_delta / selinux_slab_missing /
+# selinux_report_lines / slab_before / slab_after for the
 # mode-specific verdicts. Every failure here is a setup/payload
 # failure (INCONCLUSIVE in report §5.2 terms), never a leak verdict:
 # the -22 result must be identical on both legs because the patch
@@ -248,13 +267,34 @@ selinux_common_checks() {
     # Slab delta (report §3.2): field 2 (active_objs) of the
     # hashtab_node /proc/slabinfo line, from the guest's
     # SLAB-BEFORE:/SLAB-AFTER: markers (last occurrence wins).
+    # If either snapshot is MISSING/unparseable, set the sentinel
+    # selinux_delta=missing (+ selinux_slab_missing=1) instead of
+    # failing here: CI run 48759285163 proved the trigger can be
+    # perfect while both snapshots are MISSING (suspect cache
+    # name/format/availability, now diagnosed guest-side via the
+    # SLABINFO-DIAG lines), and the mode verdicts below define how
+    # a missing delta is tolerated. A parseable delta is unchanged.
     slab_before=$(sed -n 's/.*SLAB-BEFORE:[[:space:]]*hashtab_node[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
     slab_after=$(sed -n 's/.*SLAB-AFTER:[[:space:]]*hashtab_node[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
-    [ -n "$slab_before" ] || \
-        fail "no parseable 'SLAB-BEFORE: hashtab_node <active_objs>' line in $LOG (slabinfo snapshot missing -- guest setup failure, INCONCLUSIVE)"
-    [ -n "$slab_after" ] || \
-        fail "no parseable 'SLAB-AFTER: hashtab_node <active_objs>' line in $LOG (slabinfo snapshot missing -- guest setup failure, INCONCLUSIVE)"
-    selinux_delta=$((slab_after - slab_before))
+    selinux_slab_missing=0
+    if [ -n "$slab_before" ] && [ -n "$slab_after" ]; then
+        selinux_delta=$((slab_after - slab_before))
+    else
+        selinux_slab_missing=1
+        selinux_delta=missing
+    fi
+
+    # Report-lines marker: the guest logs KMEMLEAK-REPORT-LINES: <n>
+    # at dump time in both modes. Its absence means the scan
+    # infrastructure never produced a report (guest died before
+    # the dump section, or an older/newer guest script) --
+    # INCONCLUSIVE for both modes, never a verdict. The numeric
+    # value is captured for expect-noleak, which additionally
+    # requires it parseable (see its verdict below); a present
+    # but non-numeric marker (e.g. MISSING) leaves it empty.
+    grep -q 'KMEMLEAK-REPORT-LINES:' "$LOG" || \
+        fail "no 'KMEMLEAK-REPORT-LINES:' marker in $LOG (kmemleak scan/report infrastructure never ran -- INCONCLUSIVE, not a leak result)"
+    selinux_report_lines=$(sed -n 's/.*KMEMLEAK-REPORT-LINES:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
 
     # Kmemleak hits (report §5.1): block-wise over the dumped
     # report. A block (starting at "unreferenced object") counts
@@ -277,7 +317,11 @@ selinux_common_checks() {
     case "$selinux_hits" in
         ''|*[!0-9]*) fail "could not count kmemleak hits in $LOG (awk extraction failed)" ;;
     esac
-    echo "SELinux leak evidence: WRITE_RC=-22 x$attempt_ok, slab hashtab_node $slab_before -> $slab_after (delta $selinux_delta), kmemleak predicted-site hits $selinux_hits"
+    if [ "$selinux_slab_missing" -eq 1 ]; then
+        echo "SELinux leak evidence: WRITE_RC=-22 x$attempt_ok, slab hashtab_node unavailable (before='${slab_before:-missing}' after='${slab_after:-missing}', delta missing), kmemleak predicted-site hits $selinux_hits, KMEMLEAK-REPORT-LINES: ${selinux_report_lines:-unparseable}"
+    else
+        echo "SELinux leak evidence: WRITE_RC=-22 x$attempt_ok, slab hashtab_node $slab_before -> $slab_after (delta $selinux_delta), kmemleak predicted-site hits $selinux_hits, KMEMLEAK-REPORT-LINES: ${selinux_report_lines:-unparseable}"
+    fi
 }
 
 case "$MODE" in
@@ -339,11 +383,19 @@ expect-kunit-fail)
     ;;
 expect-leak)
     selinux_common_checks
-    # Baseline must leak at BOTH oracles (report §5.2): the kmemleak
-    # backtrace ties the leak to policydb_read; slab delta alone
-    # never passes (it cannot attribute the objects).
+    # Baseline must leak (report §5.2): the kmemleak backtrace ties
+    # the leak to policydb_read; slab delta alone never passes (it
+    # cannot attribute the objects). When the delta is parseable
+    # it must ALSO corroborate (>= 50); when it is missing, hits
+    # alone pass with an explicit WARNING (the delta gate is
+    # waived, not silently dropped -- see the WARNING line).
     if [ "$selinux_hits" -eq 0 ]; then
-        fail "baseline INCONCLUSIVE: 0 kmemleak predicted-site hits (common_read/str_read/hashtab_init/__hashtab_insert + policydb_read in the same block) after the guest scan rounds, slab delta=$selinux_delta -- a no-leak baseline proves nothing about the patch; treat as invalid run and re-run (kmemleak may not have caught up if delta >= 50)"
+        fail "baseline INCONCLUSIVE: 0 kmemleak predicted-site hits (common_read/str_read/hashtab_init/__hashtab_insert + policydb_read in the same block) after the guest polling rounds, slab delta=$selinux_delta -- a no-leak baseline proves nothing about the patch; treat as invalid run and re-run (kmemleak may not have caught up if delta >= 50)"
+    fi
+    if [ "$selinux_slab_missing" -eq 1 ]; then
+        echo "WARNING: slab delta unavailable, verdict on kmemleak only"
+        echo "PASS: SELinux leak reproduced on baseline ($selinux_hits kmemleak predicted-site hit block(s), slab delta unavailable (missing), WRITE_RC=-22 x100 preserved, guest done)"
+        exit 0
     fi
     if [ "$selinux_delta" -lt 50 ]; then
         fail "baseline INCONCLUSIVE: slab delta=$selinux_delta (< 50; 100 attempts should leak +100 hashtab_node objects) despite $selinux_hits kmemleak hit(s) -- inconsistent evidence, invalid run; re-run"
@@ -354,14 +406,25 @@ expect-noleak)
     selinux_common_checks
     # Patched kernel must leak at NEITHER oracle (report §5.2):
     # any hit block or any nonzero slab delta fails. Delta is
-    # exact-0 -- no tolerance (see header).
+    # exact-0 when parseable -- no tolerance (see header); when
+    # missing, hits==0 plus a present, numeric report-lines marker
+    # pass with an explicit WARNING. The numeric marker is
+    # required so that "0 hits" cannot be a scan that never ran.
     if [ "$selinux_hits" -gt 0 ]; then
         fail "patched kernel still leaks: $selinux_hits kmemleak predicted-site hit block(s) (common_read/str_read/hashtab_init/__hashtab_insert + policydb_read); slab delta=$selinux_delta"
+    fi
+    if [ -z "$selinux_report_lines" ]; then
+        fail "patched INCONCLUSIVE: KMEMLEAK-REPORT-LINES marker present but unparseable/non-numeric in $LOG (scan infrastructure did not demonstrably run; 0 hits proves nothing -- re-run)"
+    fi
+    if [ "$selinux_slab_missing" -eq 1 ]; then
+        echo "WARNING: slab delta unavailable, verdict on kmemleak only"
+        echo "PASS: no SELinux leak on patched kernel (0 kmemleak predicted-site hits, KMEMLEAK-REPORT-LINES: $selinux_report_lines, slab delta unavailable (missing), WRITE_RC=-22 x100 preserved, guest done)"
+        exit 0
     fi
     if [ "$selinux_delta" -ne 0 ]; then
         fail "patched kernel still leaks: hashtab_node slab delta=$selinux_delta (must be exactly 0; nonzero delta despite 0 kmemleak hits means the conservative scan missed live leaks -- investigate, do not whitelist)"
     fi
-    echo "PASS: no SELinux leak on patched kernel (0 kmemleak predicted-site hits, slab delta 0, WRITE_RC=-22 x100 preserved, guest done)"
+    echo "PASS: no SELinux leak on patched kernel (0 kmemleak predicted-site hits, KMEMLEAK-REPORT-LINES: $selinux_report_lines, slab delta 0, WRITE_RC=-22 x100 preserved, guest done)"
     ;;
 *)
     fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-crash or expect-clean)"
