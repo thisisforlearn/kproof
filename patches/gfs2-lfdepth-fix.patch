@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH] gfs2: validate lf_depth against inode depth in get_leaf()
+
+i_depth is validated when the dinode is loaded
+(fs/gfs2/glops.c:453-463: gfs2_consist_inode() + -EIO for
+di_depth out of range), but lf_depth read from a leaf block on
+disk is never compared against it.
+
+With a crafted or corrupted leaf carrying lf_depth > i_depth,
+BIT(dip->i_depth - lf_depth) underflows to a huge shift count.
+The shift is undefined behavior, and on x86-64 the masked count
+truncates to len == 0 in the u32 destination, so dir_e_read()
+never advances its hash index and readdir spins in-kernel.
+gfs2_dir_exhash_dealloc() likewise never advances and repeatedly
+processes the same leaf. dir_split_leaf() performs the same
+shift, and its !half_len guard runs only after that shift and
+after new_leaf() has allocated a block; a larger depth delta can
+mask to a non-zero wrong len and bypass the guard entirely.
+
+Validate lf_depth centrally in get_leaf(), which already takes
+the dinode (dip) and through which every lf_depth reader obtains
+its leaf buffer: dir_e_read() via gfs2_dir_read_leaf(),
+gfs2_dir_exhash_dealloc(), and dir_split_leaf() (get_leaf() at
+fs/gfs2/dir.c:1030, before its BIT() use). Reject
+lf_depth > i_depth with gfs2_consist_inode() and -EIO, following
+the di_depth validation in gfs2_get_inode() and the existing
+depth-inconsistency handling in dir_split_leaf()
+(fs/gfs2/dir.c:1053-1056).
+
+Legitimate images are unaffected: kernel-written leaves always
+satisfy lf_depth <= i_depth (dir_make_exhash() starts at depth
+0, dir_split_leaf() returns "can't split" when lf_depth ==
+i_depth, and chained leaves inherit the head leaf's depth), and
+lf_depth == i_depth remains allowed. No Fixes tag is included:
+no introducing commit is proven.
+
+Reported-by: Guikun Yang <yangguikun19@qq.com>
+Link: https://lore.kernel.org/all/tencent_B367A2067C2EA3845289BED747449C264D09@qq.com/
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ fs/gfs2/dir.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/fs/gfs2/dir.c b/fs/gfs2/dir.c
+index 52248d7..2375aab 100644
+--- a/fs/gfs2/dir.c
++++ b/fs/gfs2/dir.c
+@@ -768,12 +768,19 @@ static int get_leaf(struct gfs2_inode *dip, u64 leaf_no,
+ 	struct inode *inode = &dip->i_inode;
+ 	struct gfs2_glock *gl = gfs2_inode_glock(inode);
+ 	struct gfs2_sbd *sdp = GFS2_SB(inode);
++	struct gfs2_leaf *leaf;
+ 	int error;
+ 
+ 	error = gfs2_meta_read(gl, leaf_no, DIO_WAIT, 0, bhp);
+ 	if (!error && gfs2_metatype_check(sdp, *bhp, GFS2_METATYPE_LF)) {
+ 		/* pr_info("block num=%llu\n", leaf_no); */
+ 		error = -EIO;
++	} else if (!error) {
++		leaf = (struct gfs2_leaf *)(*bhp)->b_data;
++		if (be16_to_cpu(leaf->lf_depth) > dip->i_depth) {
++			gfs2_consist_inode(dip);
++			error = -EIO;
++		}
+ 	}
+ 
+ 	return error;

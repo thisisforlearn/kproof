@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH] net: rtl8139: write computed PM-enable value to Config1 in probe
+
+In rtl8139_init_board(), for chips CH_8139B and later, probe reads
+Config1 into tmp8 and computes the desired value in new_tmp8:
+clear LWAKE on HasLWake chips and set Cfg1_PM_Enable. It then
+compares new_tmp8 against tmp8 and, under Cfg9346 unlock, writes
+Config1 back -- but writes the unchanged tmp8 instead of
+new_tmp8. The computed fixup is therefore a silent no-op:
+Cfg1_PM_Enable is never set and LWAKE is never cleared by this
+path, leaving PCI PM/wake behaviour at whatever firmware left
+behind. The adjacent Config4 fixup correctly writes its
+modified value.
+
+Write new_tmp8 to Config1 so the intended PM-enable fixup
+takes effect. No other Config1 write in probe changes: the
+pre-CH_8139B branch already writes its modified tmp8, and the
+only other Config1 write is inside #if 0 in
+rtl8139_check_media().
+
+No Fixes tag: no introducing commit is identified from the
+available evidence (shallow tree; GitHub commit search for
+new_tmp8/Config1 returned no commits). No syzbot report known.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/net/ethernet/realtek/8139too.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+diff --git a/drivers/net/ethernet/realtek/8139too.c b/drivers/net/ethernet/realtek/8139too.c
+index 8241bcf..e641d53 100644
+--- a/drivers/net/ethernet/realtek/8139too.c
++++ b/drivers/net/ethernet/realtek/8139too.c
+@@ -863,7 +863,7 @@ match:
+ 		new_tmp8 |= Cfg1_PM_Enable;
+ 		if (new_tmp8 != tmp8) {
+ 			RTL_W8 (Cfg9346, Cfg9346_Unlock);
+-			RTL_W8 (Config1, tmp8);
++			RTL_W8 (Config1, new_tmp8);
+ 			RTL_W8 (Cfg9346, Cfg9346_Lock);
+ 		}
+ 		if (rtl_chip_info[tp->chipset].flags & HasLWake) {
