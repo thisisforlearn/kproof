@@ -40,7 +40,7 @@
 #     On helper failure (nonzero rc) FAIL LOUD and do not mount ro --
 #     patching the wrong block/depth assumptions would prove nothing.
 #   Phase C (trigger, only if A+B passed): loop-mount ro, log
-#     MOUNT_RO_RC=0, drop_caches attempt, `timeout 20 ls -f /mnt/d`
+#     MOUNT_RO_RC=0, drop_caches attempt, `timeout 20 ls -A /mnt/d`
 #     capturing LS_RC, print the done marker (only here: A+B passed
 #     and ls returned), then a guarded umount and poweroff.
 #     On the baseline kernel ls spins inside getdents64 in the
@@ -302,7 +302,7 @@ else
         log "MOUNT_RO_OK"
         echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
         log "DROP_CACHES_RC=$?"
-        timeout 20 ls -f /mnt/d > /tmp/ls.out 2>&1
+        timeout 20 ls -A /mnt/d > /tmp/ls.out 2>&1
         LS_RC=$?
         log "LS_RC=$LS_RC"
         while IFS= read -r _lsline; do

@@ -519,11 +519,11 @@ expect-gfs2-crash)
     # getdents64 and the guest watchdog (240s) powers the VM off, so
     # a wedged guest with the UBSAN report is the expected baseline
     # termination, not a failure.
-    grep -q 'shift-out-of-bounds' "$LOG" || \
-        fail "baseline: no UBSAN 'shift-out-of-bounds' report in $LOG (patched image did not trigger the UB shift -- wrong leaf patched, UBSAN_SHIFT missing, or the fix leaked in)"
+    grep -qE 'shift-out-of-bounds|shift exponent|runtime error:.*shift' "$LOG" || \
+        fail "baseline: no UBSAN shift report in $LOG (patched image did not trigger the UB shift -- wrong leaf patched, UBSAN_SHIFT missing, or the fix leaked in)"
     grep -qE 'dir\.c:1569|dir_e_read' "$LOG" || \
         fail "baseline: UBSAN shift report present but no 'dir.c:1569' / 'dir_e_read' location in $LOG (shift fired at the wrong site)"
-    echo "PASS: GFS2 lf_depth UB reproduced on baseline (LF_AFTER=0009 patched, MOUNT_RO_RC=0, UBSAN shift-out-of-bounds at dir.c:1569/dir_e_read; guest done marker not required)"
+    echo "PASS: GFS2 lf_depth UB reproduced on baseline (LF_AFTER=0009 patched, MOUNT_RO_RC=0, UBSAN shift report at dir.c:1569/dir_e_read; guest done marker not required)"
     ;;
 expect-gfs2-clean)
     gfs2_common_checks
@@ -538,12 +538,14 @@ expect-gfs2-clean)
     ls_rc=$(sed -n 's/.*LS_RC=\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
     [ -n "$ls_rc" ] || fail "patched leg: no LS_RC= line in $LOG (ls never returned -- guest wedged, fix not working)"
     [ "$ls_rc" -ne 0 ] || fail "patched leg: LS_RC=0 (ls succeeded on the patched image; the lf_depth patch did not take effect on the live leaf)"
+    grep -q 'LS_OUT: .*Input/output error' "$LOG" || \
+        fail "patched leg: ls failed without an Input/output error line (nonzero LS_RC may be a usage/other error, not the lf_depth EIO -- see LS_OUT lines in the tail above)"
     grep -q 'GFS2-REPRO: done' "$LOG" || \
         fail "patched leg: no 'GFS2-REPRO: done' marker in $LOG (guest did not finish cleanly after the fast EIO)"
     if grep -qE 'dir\.c:1569' "$LOG"; then
         fail "patched kernel still executes the UB shift at dir.c:1569 (UBSAN location present)"
     fi
-    if grep -E 'shift-out-of-bounds' "$LOG" | grep -qE 'dir\.c|dir_e_read|gfs2'; then
+    if grep -E 'shift-out-of-bounds|shift exponent|runtime error:.*shift' "$LOG" | grep -qE 'dir\.c|dir_e_read|gfs2'; then
         fail "patched kernel still reports a UBSAN shift-out-of-bounds for gfs2/dir.c (see log tail above)"
     fi
     echo "PASS: GFS2 lf_depth rejected on patched kernel (LF_AFTER=0009, MOUNT_RO_RC=0, LS_RC=$ls_rc fast EIO, GFS2-REPRO: done, no UBSAN shift for dir.c)"
