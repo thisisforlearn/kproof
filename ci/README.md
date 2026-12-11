@@ -34,6 +34,8 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `jffs2 patched` | `true` | `jffs2-clearing-fix.patch` (fix alone) | `expect-jffs2-clean` | Same race ×8 iterations, each group-killed after 20 s (`iteration N finished rc=137`), guest done marker, no jffs2 BUG, no panic |
 | `plx_dma baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-crash` (rip_re below) | Guest force-binds `plx_dma` to the ne2k I/O BAR0 (bind succeeds: probe stores the PIO cookie, never touches the BAR), then root sysfs **unbind** faults: `readl(bar+0x238)` in `__plx_dma_stop` via `plx_dma_remove`; BUG header + co-located RIP + CR2 = port+0x10000+0x238 panics the guest (no done marker) |
 | `plx_dma patched` | `true` | `plx-dma-bar-fix.patch` (fix alone) | `expect-clean` (rip_re below) | Probe rejects the non-MEM BAR0 with `-ENODEV` before `pcim_iomap_regions()`: bind write rc != 0, guest logs `patched-bind-rejected`, skips the unbind trigger, prints done; no BUG/oops/panic |
+| `gpio-merrifield baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-crash` (rip_re below) | Guest force-binds `gpio-merrifield` to the piix3-ide I/O BAR1 (primary IDE cmd port 0x1f0); probe iomaps BAR1 first and its first raw access `readl(base+0)` faults on the PIO cookie; BUG header + co-located RIP `mrfld_gpio_probe` + CR2 = port+0x10000+0x00 panics the guest (no done marker) |
+| `gpio-merrifield patched` | `true` | `gpio-merrifield-bar-fix.patch` (fix alone) | `expect-clean` (rip_re below) | Probe rejects the non-MEM BAR1 with `-ENODEV` before `pcim_iomap_region(pdev, 1, …)`: bind write rc != 0, guest prints done; no BUG/oops/panic |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -104,18 +106,19 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma} × {baseline, patched}` = 10 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs) → evaluate (plx_dma legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`) → upload logs |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma baseline legs) |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield} × {baseline, patched}` = 12 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`) → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
 | `ci/scripts/repro-gfs2.sh` | GFS2 guest driver `/init` runs on gfs2 legs: 240 s watchdog, gunzips `/gfs2-image.gz`, creates a 120-file exhash dir, runs `/gfs2_patch_leaf` (static C helper, `ci/guest/gfs2_patch_leaf.c`) to locate the `f000` leaf, verify `lf_depth == 8` and patch one byte to 9, mounts ro and runs `timeout 20 ls -f /mnt/d`; done marker only if Phases A+B passed and ls returned (see **GFS2 lf_depth harness** below) |
-| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior). On the jffs2 leg `$REPRO_BINARY` is the compiled `ci/repro/jffs2-repro.c` packed as `/jffs2-repro` (`REPRO_BINARY_DEST=jffs2-repro`). On the plx_dma leg only `$REPRO_SCRIPT` is set (`repro-plx.sh` → `/repro-plx.sh`, no binary/image — the generic mechanism is the whole packing story; `/init` dispatches on the packed script name, not on `/proc/cmdline`) |
+| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior). On the jffs2 leg `$REPRO_BINARY` is the compiled `ci/repro/jffs2-repro.c` packed as `/jffs2-repro` (`REPRO_BINARY_DEST=jffs2-repro`). On the plx_dma leg only `$REPRO_SCRIPT` is set (`repro-plx.sh` → `/repro-plx.sh`, no binary/image — the generic mechanism is the whole packing story; `/init` dispatches on the packed script name, not on `/proc/cmdline`). On the gpio-merrifield leg likewise only `$REPRO_SCRIPT` is set (`repro-gpio-merrifield.sh` → `/repro-gpio-merrifield.sh`, no binary/image) |
 | `ci/scripts/repro-jffs2.sh` | JFFS2 guest driver `/init` runs on jffs2 legs: 480 s watchdog, mounts proc/sys/devtmpfs, preflights the block2mtd sysfs parameter + applets, runs `/jffs2-repro` under `setsid` ×8 iterations, group-kills (SIGKILL) each after 20 s, tears down leftover mount/loop state between iterations, done marker only if all iterations completed (see **JFFS2 CLEARING harness** below) |
 | `ci/repro/jffs2-repro.c` | vendored syzbot C reproducer (ReproC `x=16cb5e6d580000`, extid `40179a6b1f86287d2848`): self-builds a 384 KiB jffs2 image (ino 2 with 50 frags + oversized symlink), binds loop→block2mtd (erase 65536), mounts at `/tmp/jffs2_mnt`, races 10 dentry readers vs 10 `open_by_handle_at` readers + 2 writers + GC kicker for 20 s (optional HW-breakpoint delay on `jffs2_kill_fragtree`, degrades gracefully) |
 | `ci/scripts/repro-plx.sh` | PLX DMA guest driver `/init` runs on plx_dma legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `plx_dma` driver + `setsid`, scans for an INTx-capable I/O-BAR0 device (`ne2k` devhint tiers, same as `repro-bar-bind.sh`), logs the target marker with `expected_cr2` = port+0x10000+0x238, unbinds the native driver, sets `driver_override=plx_dma`, binds from a `setsid` child. Patched (bind rc != 0): logs `patched-bind-rejected`, skips the unbind trigger, prints done. Baseline (bind rc == 0): triggers the fault with a root sysfs unbind from a `setsid` child — the guest panics mid-unbind and never reaches done (see **PLX DMA fault-on-unbind harness** below) |
-| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, and the JFFS2 BUG-header/RIP-window + rc=137-iteration gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma legs — see **PLX DMA fault-on-unbind harness** below.) |
+| `ci/scripts/repro-gpio-merrifield.sh` | Merrifield GPIO guest driver `/init` runs on gpio-merrifield legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `gpio-merrifield` driver + `setsid`, scans for an I/O-BAR1 device preferring piix3-ide (`8086:7010`, BAR1 = primary IDE cmd port 0x1f0; no INTx requirement — `pci_alloc_irq_vectors` is after the fault), logs the target marker with `expected_cr2` = port+0x10000+0x00, unbinds the native driver, sets `driver_override=gpio-merrifield`, binds from a `setsid` child. Baseline: the probe's first BAR1 `readl` faults and panics the guest mid-bind (no done). Patched (bind rc != 0): prints done (see **gpio-merrifield BAR1 probe harness** below) |
+| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, and the JFFS2 BUG-header/RIP-window + rc=137-iteration gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -642,6 +645,131 @@ bash ci/scripts/check-log.sh serial.log expect-crash \
 # ... rebuild, then check with expect-clean (same rip_re).
 ```
 
+## gpio-merrifield BAR1 probe harness
+
+Proof for `patches/gpio-merrifield-bar-fix.patch` (reject a
+non-`IORESOURCE_MEM` BAR1/BAR0 in `mrfld_gpio_probe()` with
+`-ENODEV`, each immediately before its `pcim_iomap_region()`; design
+record `findings4/gpio-merrifield.md`, patch record
+`findings4/fix-gpio-patch.md`, harness record
+`findings4/fix-gpio-harness.md`). The decisive path is BAR1:
+
+```
+echo <bdf> > /sys/bus/pci/devices/<bdf>/driver_override  (gpio-merrifield)
+echo <bdf> > /sys/bus/pci/drivers/gpio-merrifield/bind    (guest root, setsid child)
+  → mrfld_gpio_probe()          gpio-merrifield.c:69-127
+    → pcim_enable_device()      :77-79 (no BAR-type check)
+    → pcim_iomap_region(pdev, 1, ...)   :81  BAR1 iomapped FIRST
+    → readl(base + 0 * sizeof(u32))     :85  first raw access → faults
+```
+
+For an I/O-port BAR1 `pci_iomap()` returns a PIO port cookie
+(port + PIO_OFFSET 0x10000), not an `ioremap()`, and the `:85` `readl`
+dereferences it. Nothing preempts the fault: the ACPI pinctrl-name
+lookup (`:103`) and `pci_alloc_irq_vectors(..., PCI_IRQ_ALL_TYPES)`
+(`:111`) are both after `:85`, and the probe never uses the device
+`id`/`driver_data`, so the dummy `driver_override` id is harmless.
+BAR0 is the secondary path: it is iomapped at `:96` into
+`priv->reg_base` and dereferenced later by the tangier helpers
+(`devm_tng_gpio_probe` at `:121`), so the patch checks BAR0 before
+`:96` as well — but this harness triggers BAR1, the first fault.
+
+**Guest protocol (`ci/scripts/repro-gpio-merrifield.sh`, watchdog
+180 s, markers `KPROOF-REPRO:`; adapted from `repro-bar-bind.sh`'s
+piix3-ide branch — same `0x`-strip resource parsing, same `setsid`
+child-shell bind pattern; `repro-bar-bind.sh` itself is untouched):**
+parameters from `/proc/cmdline` (`kproof_driver=gpio-merrifield`,
+`kproof_bar=1` — enforced, BAR1 is the decisive path —
+`kproof_off=0x00` — enforced, it is `0 * sizeof(u32)` at `:85` —
+`kproof_devhint=piix3-ide`). The sysfs driver name is the literal
+`.name = "gpio-merrifield"` (`gpio-merrifield.c:136`); preflight
+`/sys/bus/pci/drivers/gpio-merrifield` + `setsid`; scan
+`/sys/bus/pci/devices/*` for an I/O BAR1 (`IORESOURCE_IO`, start
+!= 0), preferring piix3-ide (`8086:7010`; BAR1 = primary IDE command
+port, 0x1f0 in the pc machine) then the first I/O-BAR1 candidate —
+**no INTx requirement** (unlike the ne2k tiers: there is no IRQ gate
+before `:85`, and no fallback restriction is needed) — logging every
+candidate; log the target marker with `expected_cr2` = BAR1 port +
+0x10000 (PIO_OFFSET) + 0x00; unbind the native driver;
+`driver_override=gpio-merrifield`; bind from a `setsid` child and log
+`bind attempt returned rc=`:
+
+- **Baseline:** the `:85` `readl` page-faults and `panic_on_oops=1` +
+  `oops=panic` panic the guest mid-bind, so `done` is never printed.
+  If a future probe change made the bind return without faulting, the
+  guest still prints `done` — and the crash-mode checker then fails
+  loudly for lack of the signature. A no-fault baseline proving
+  nothing must fail, not pass.
+- **Patched:** the fixed probe rejects the I/O BAR1 (`-ENODEV`)
+  before `pcim_iomap_region(pdev, 1, …)`, the bind write returns
+  rc != 0, and the guest prints `done` and powers off.
+
+**Checker rules (`check-log.sh` — the BAR modes `expect-crash` /
+`expect-clean` are reused verbatim, no gpio-specific modes; the only
+checker change is the documented `rip_re` in the header):** the
+matrix passes `rip_re=mrfld_gpio_probe` (verified against
+`drivers/gpio/gpio-merrifield.c`: the faulting `readl(base + 0)` at
+`:85` is directly in `mrfld_gpio_probe` (`:69-127`); `readl` inlines
+on x86 so there is no helper symbol to alternate with, and the probe
+is reached only as a callback, never inlined into a caller).
+
+- **`expect-crash` (baseline) PASS:** a `BUG: unable to handle page
+  fault for address:` header with a co-located (30-line window)
+  `RIP: 0010:mrfld_gpio_probe` line, **and** the oops `CR2` exactly
+  equals the guest's `expected_cr2` marker (port + 0x10000 + 0x00).
+  Done marker not required — the panic mid-bind is the correct
+  termination.
+- **`expect-clean` (patched) PASS:** no page-fault BUG, no
+  `Oops: [#1]`, no `Kernel panic`, the guest target marker present,
+  `bind attempt returned rc=` present and **nonzero** (the fix
+  working), and the guest `done` marker. A silent skip cannot pass.
+
+**Kernel config (asserted `=y`):** `GPIOLIB` (menuconfig bool, no
+default y — gates the whole gpio menu, `drivers/gpio/Kconfig:12-21`),
+`X86_EXTENDED_PLATFORM` (default y, `arch/x86/Kconfig:561-563`),
+`X86_PLATFORM_DEVICES` (default y, depends on `X86`,
+`drivers/platform/x86/Kconfig:6-9`), `X86_INTEL_MID`
+(`arch/x86/Kconfig:629-638`: depends on the two defaults above, on
+`PCI`, on `X86_64 || (EXPERT && PCI_GOANY)` — satisfied by `X86_64`
+on the defconfig base, so **no `EXPERT` and no `COMPILE_TEST`** —
+and on `X86_IO_APIC`, `def_bool y` via `X86_LOCAL_APIC`),
+`GPIO_MERRIFIELD` (tristate, depends on `X86_INTEL_MID`, selects
+`GPIO_TANGIER`, `drivers/gpio/Kconfig:1922-1925`), with
+`GPIO_TANGIER` asserted too (proving the select survived
+`olddefconfig`). QEMU runs with the default `QEMU_SMP=2`; the target
+device is the pc machine's integrated piix3-ide function (no
+`-device` needed; do not add one).
+
+**Assumptions to validate on first CI run:** (1) the config chain
+above survives `olddefconfig` on the x86_64 defconfig base — the
+build asserts exact `=y` for each symbol; if an assert fails, the leg
+is a harness bug (do not weaken to `=m`: the guest loads no modules
+and force-binds the built-in driver). (2) piix3-ide BAR1 is an I/O
+BAR (`Region 1: I/O ports at ...`, guest candidate/chosen lines show
+`bar1=0x1f0`). (3) The registered sysfs name is the literal
+`gpio-merrifield` (`.name`, `gpio-merrifield.c:136`); the guest's
+underscore fallback (`gpio_merrifield`) fires only if the literal
+name is missing. (4) `panic_on_oops=1` + the `oops=panic` cmdline
+token turn the oops into a guest panic before the `setsid` child
+returns, so no `done` marker survives on the baseline.
+
+Manual local run (gpio-merrifield legs, Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=gpio-merrifield
+# baseline leg (no patch; MUST fault at the BAR1 readl during bind):
+APPLY_PATCH=false PATCH_FILES="" bash ci/scripts/build-kernel.sh
+REPRO_SCRIPT=$PWD/ci/scripts/repro-gpio-merrifield.sh \
+EXTRA_REQUIRED_APPLETS="setsid cat ls readlink basename" \
+  bash ci/scripts/make-initramfs.sh
+KPROOF_BAR=1 KPROOF_OFF=0x00 KPROOF_DEVHINT=piix3-ide \
+  bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-crash \
+  'mrfld_gpio_probe'
+# patched leg: APPLY_PATCH=true PATCH_FILES="gpio-merrifield-bar-fix.patch",
+# ... rebuild, then check with expect-clean (same rip_re).
+```
+
 ## History: generic PCI BAR-bind harness
 
 The previous matrix (PCI drivers `m_can_pci` / `intel-ish` /
@@ -650,12 +778,15 @@ force-bind to a QEMU device with an I/O-port BAR) is retired from
 `.github/workflows/kproof-verify.yml` and superseded by the sbitmap
 KUnit matrix above. Retained in the tree, unreferenced by the current
 workflow: the guest driver `ci/scripts/repro-bar-bind.sh` (the plx_dma
-guest `ci/scripts/repro-plx.sh` is its fault-on-unbind descendant). The
+guest `ci/scripts/repro-plx.sh` is its fault-on-unbind descendant; the
+gpio-merrifield guest `ci/scripts/repro-gpio-merrifield.sh` is its
+piix3-ide probe-fault descendant). The
 `expect-crash` / `expect-clean` modes
 in `ci/scripts/check-log.sh` (30-line BUG/RIP co-location window + CR2
 arithmetic; no-BUG/oops/panic + target marker + non-zero bind rc +
-`done`) are retained intact and now reused by the plx_dma legs (see
-**PLX DMA fault-on-unbind harness** above). Also retained: the
+`done`) are retained intact and now reused by the plx_dma and
+gpio-merrifield legs (see **PLX DMA fault-on-unbind harness** and
+**gpio-merrifield BAR1 probe harness** above). Also retained: the
 `m_can_pci` /
 `dw_mmc_pci` cases in `ci/scripts/build-kernel.sh`, and the historical
 patches (`patches/intel-qep-bar-fix.patch`,

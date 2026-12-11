@@ -6,8 +6,9 @@
 # expect-noleak below), or, for history, the generic PCI BAR-bind
 # reproducer (matrix drivers: m_can_pci, intel-ish, dw_mmc_pci;
 # findings3/fix-bar-harness.md). The BAR modes are kept intact; the
-# plx_dma legs (fault-on-unbind, repro-plx.sh) reuse them verbatim
-# with their own rip_regex (see below).
+# plx_dma legs (fault-on-unbind, repro-plx.sh) and the
+# gpio-merrifield legs (BAR1 probe readl, repro-gpio-merrifield.sh)
+# reuse them verbatim with their own rip_regex (see below).
 #
 # Usage:
 #   check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail>
@@ -25,6 +26,18 @@
 #     intel-ish:  ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe
 #     dw_mmc_pci: dw_mci_probe|dw_mci_pci_probe|mci_readl
 #     plx_dma:    plx_dma_remove|__plx_dma_stop|plx_dma_stop|plx_dma_probe
+#     gpio-merrifield: mrfld_gpio_probe
+#       (gpio-merrifield also reuses expect-crash/expect-clean verbatim
+#        -- no driver-specific modes. Verified in
+#        drivers/gpio/gpio-merrifield.c: the faulting first raw access
+#        readl(base + 0) at :85 is directly in mrfld_gpio_probe
+#        (:69-127; readl is inline on x86, so no helper symbol exists
+#        to alternate with, and probe is reached only as a callback,
+#        never inlined into a caller). Crash still requires the BUG
+#        header + co-located RIP + CR2 == port+0x10000+0x00 from the
+#        guest's expected_cr2 marker; clean still requires bind
+#        rc != 0 (patched probe rejected the I/O BAR1) + done. See
+#        repro-gpio-merrifield.sh / findings4/fix-gpio-harness.md.)
 #       (plx_dma reuses expect-crash/expect-clean verbatim -- no
 #       plx-specific modes. Verified in drivers/dma/plx_dma.c: the
 #       static __plx_dma_stop (:198) readl(bar+PLX_REG_CTRL) at :203 is

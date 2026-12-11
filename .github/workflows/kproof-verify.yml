@@ -82,7 +82,28 @@ name: kproof kernel verify
 # (selects DMA_ENGINE). The BAR checker modes are reused verbatim.
 # See findings4/fix-plx-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma} x {baseline, patched} = 10 jobs
+# gpio-merrifield (driver=gpio-merrifield;
+# patches/gpio-merrifield-bar-fix.patch, the per-BAR IORESOURCE_MEM
+# rejects of BAR1/BAR0 in mrfld_gpio_probe() before their respective
+# pcim_iomap_region() calls):
+#   baseline (NO patch): probe iomaps BAR1 first and its first raw
+#            access readl(base+0) faults on the PIO cookie when the
+#            guest force-binds gpio-merrifield to the piix3-ide I/O
+#            BAR1 (checker mode expect-crash with
+#            rip_re=mrfld_gpio_probe; CR2 = port+0x10000+0x00).
+#   patched  (fix patch): probe rejects the I/O BAR1 with -ENODEV, the
+#            bind write returns nonzero, the guest prints done
+#            (checker mode expect-clean).
+# Guest driver: ci/scripts/repro-gpio-merrifield.sh (adapted from the
+# retired generic BAR-bind guest, piix3-ide branch; bar=1,
+# offset=0x00, devhint=piix3-ide forwarded as kproof_* cmdline
+# tokens). Kernel built with CONFIG_GPIOLIB=y + CONFIG_X86_INTEL_MID=y
+# + CONFIG_GPIO_MERRIFIELD=y (selects CONFIG_GPIO_TANGIER=y; the
+# X86_INTEL_MID chain is satisfiable on the x86_64 defconfig base --
+# see ci/scripts/build-kernel.sh). The BAR checker modes are reused
+# verbatim. See findings4/fix-gpio-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield} x {baseline, patched} = 12 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
@@ -100,7 +121,7 @@ name: kproof kernel verify
 # (ci/scripts/repro-bar-bind.sh) and its patches remain in the tree
 # for history, unreferenced here; its checker modes
 # (expect-crash/expect-clean in ci/scripts/check-log.sh) are reused
-# verbatim by the plx_dma legs above.
+# verbatim by the plx_dma and gpio-merrifield legs above.
 #
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
@@ -232,6 +253,38 @@ jobs:
             offset: "0x238"
             devhint: "ne2k"
             rip_re: "plx_dma_remove|__plx_dma_stop|plx_dma_stop|plx_dma_probe"
+          # driver=gpio-merrifield, two legs (no test patch exists;
+          # the bind-fault / bind-reject oracles are the proof).
+          # Like plx_dma these legs carry the BAR-bind matrix fields
+          # (bar/offset/devhint/rip_re):
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-crash (BUG+RIP+CR2 above)
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=gpio fix alone
+          #             -> expect-clean (bind rc!=0 + done)
+          # bar 1 is the decisive BAR (pcim_iomap_region(pdev, 1) is
+          # the first iomap, gpio-merrifield.c:81; the faulting first
+          # readl(base+0) is at :85, so offset is 0x00); rip_re is
+          # the probe callback itself (readl inlines on x86, no
+          # helper symbol). devhint=piix3-ide: BAR1 = primary IDE
+          # command port (0x1f0); no INTx gate exists before :85.
+          - driver: gpio-merrifield
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+            bar: "1"
+            offset: "0x00"
+            devhint: "piix3-ide"
+            rip_re: "mrfld_gpio_probe"
+          - driver: gpio-merrifield
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "gpio-merrifield-bar-fix.patch"
+            bar: "1"
+            offset: "0x00"
+            devhint: "piix3-ide"
+            rip_re: "mrfld_gpio_probe"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -340,7 +393,9 @@ jobs:
           # the same shape (patched "true" with
           # jffs2-clearing-fix.patch alone); the plx_dma legs follow
           # the same shape (patched "true" with
-          # plx-dma-bar-fix.patch alone). matrix.apply_patch above is
+          # plx-dma-bar-fix.patch alone); the gpio-merrifield legs
+          # follow the same shape (patched "true" with
+          # gpio-merrifield-bar-fix.patch alone). matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
           # ordered list build-kernel.sh applies.
@@ -467,6 +522,17 @@ jobs:
             REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-plx.sh" \
             EXTRA_REQUIRED_APPLETS="setsid cat ls readlink basename dmesg tail" \
               bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "gpio-merrifield" ]; then
+            # Guest driver only (no helper binary, no image: the
+            # fault is triggered in-guest via sysfs driver_override
+            # + bind); applets asserted are exactly what
+            # repro-gpio-merrifield.sh invokes. Same generic
+            # REPRO_SCRIPT mechanism as the plx_dma leg above (the
+            # per-leg initramfs /init runs the packed basename; no
+            # cmdline dispatch in the generated init).
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-gpio-merrifield.sh" \
+            EXTRA_REQUIRED_APPLETS="setsid cat ls readlink basename" \
+              bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
           fi
@@ -485,9 +551,10 @@ jobs:
           # is cross-CPU and the reproducer pins its threads to
           # online CPUs. Other legs keep run-qemu.sh's default of 2.
           QEMU_SMP: ${{ matrix.driver == 'jffs2' && '4' || '2' }}
-          # plx_dma legs only: BAR/OFF/DEVHINT from the matrix (bar,
-          # offset, devhint keys), forwarded by run-qemu.sh as
-          # kproof_bar=/kproof_off=/kproof_devhint= for repro-plx.sh.
+          # plx_dma/gpio-merrifield legs only: BAR/OFF/DEVHINT from
+          # the matrix (bar, offset, devhint keys), forwarded by
+          # run-qemu.sh as kproof_bar=/kproof_off=/kproof_devhint=
+          # for repro-plx.sh / repro-gpio-merrifield.sh.
           # Other legs carry no such matrix keys, so these evaluate
           # empty and run-qemu.sh emits no token -- the sbitmap
           # finisher and the other guests need no kproof_* BAR
@@ -511,9 +578,10 @@ jobs:
         env:
           APPLY_PATCH: ${{ matrix.apply_patch }}
           JOB_DRIVER: ${{ matrix.driver }}
-          # plx_dma legs only: the BAR-mode RIP alternation for
-          # check-log.sh argv 3 (empty on other legs, whose modes
-          # take no rip_regex and ignore the env var).
+          # plx_dma/gpio-merrifield legs only: the BAR-mode RIP
+          # alternation for check-log.sh argv 3 (empty on other
+          # legs, whose modes take no rip_regex and ignore the env
+          # var).
           RIP_RE: ${{ matrix.rip_re }}
         run: |
           if [ ! -s "$SERIAL_LOG" ]; then
@@ -543,6 +611,17 @@ jobs:
             # guest's unbind trigger (BUG + RIP in the remove path +
             # CR2 == port+0x10000+0x238); patched must reject at bind
             # (bind rc!=0) and finish. RIP_RE passed as argv 3.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean "$RIP_RE"
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash "$RIP_RE"
+            fi
+          elif [ "$JOB_DRIVER" = "gpio-merrifield" ]; then
+            # Reused BAR modes verbatim: baseline must fault at the
+            # probe's first BAR1 readl during bind (BUG + RIP in
+            # mrfld_gpio_probe + CR2 == port+0x10000+0x00); patched
+            # must reject at bind (bind rc!=0) and finish. RIP_RE
+            # passed as argv 3.
             if [ "$APPLY_PATCH" = "true" ]; then
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean "$RIP_RE"
             else

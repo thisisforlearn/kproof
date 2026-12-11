@@ -2,18 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
-# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma; see
+# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
+# gpio-merrifield; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
-# (INO_STATE_CLEARING BUG race, two-leg) and plx_dma (fault-on-unbind
-# BAR cookie, two-leg); the earlier generic BAR-bind
+# (INO_STATE_CLEARING BUG race, two-leg), plx_dma (fault-on-unbind
+# BAR cookie, two-leg) and gpio-merrifield (BAR1 probe readl, two-leg);
+# the earlier generic BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -55,12 +57,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield)" >&2
         exit 1
         ;;
 esac
@@ -206,6 +208,29 @@ CONFIG="$BUILD_DIR/.config"
 #     =y too, proving the select survived olddefconfig. No other
 #     config is needed for the primary unbind trigger (the secondary
 #     dmatest path in findings4/plx-dma.md is not used).
+#   gpio-merrifield: GPIO_MERRIFIELD (drivers/gpio/Kconfig:1922-1925,
+#     tristate "Intel Merrifield GPIO support") depends on
+#     X86_INTEL_MID and selects GPIO_TANGIER (tristate,
+#     drivers/gpio/Kconfig:780-782, selects GPIOLIB_IRQCHIP); it sits
+#     inside `if GPIOLIB` (:21; menuconfig GPIOLIB, bool, :12-19, no
+#     default y), so GPIOLIB must be forced too. X86_INTEL_MID
+#     (arch/x86/Kconfig:629-638, bool) depends on
+#     X86_EXTENDED_PLATFORM (bool default y, :561-563), on
+#     X86_PLATFORM_DEVICES (menuconfig default y, depends on X86,
+#     drivers/platform/x86/Kconfig:6-9), on PCI (=y in x86_64
+#     defconfig, and in the common assert below), on
+#     `X86_64 || (EXPERT && PCI_GOANY)` (:634 -- the first disjunct
+#     holds on the x86_64 defconfig base, so neither EXPERT nor
+#     COMPILE_TEST is needed), and on X86_IO_APIC (def_bool y,
+#     arch/x86/Kconfig:1114-1116, via X86_LOCAL_APIC on x86_64). All
+#     are satisfiable on the x86_64 defconfig base; the =y asserts
+#     below prove the whole chain survived olddefconfig (X86_INTEL_MID
+#     =y transitively proves X86_IO_APIC=y). If the asserts ever fail
+#     on a future defconfig, that is a harness bug -- do not weaken
+#     to =m: the guest loads no modules and must force-bind the
+#     built-in driver by driver_override. X86_INTEL_MID also selects
+#     I2C/DW_APB_TIMER/INTEL_SCU_PCI (:636-638); those are pulled in
+#     automatically and are not asserted (not on the repro path).
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -319,6 +344,25 @@ case "$KPROOF_DRIVER" in
         scripts/config --file "$CONFIG" \
             -e PLX_DMA
         ASSERT_SYMBOLS="CONFIG_PLX_DMA CONFIG_DMA_ENGINE"
+        ;;
+    gpio-merrifield)
+        # Built-in only (=y, never =m): the guest force-binds
+        # gpio-merrifield via driver_override (sysfs name is the
+        # literal .name "gpio-merrifield", gpio-merrifield.c:136) and
+        # loads no modules. GPIOLIB gates the whole gpio menu
+        # (drivers/gpio/Kconfig:21); X86_EXTENDED_PLATFORM and
+        # X86_PLATFORM_DEVICES are default-y deps of X86_INTEL_MID
+        # forced explicitly so the asserted chain cannot silently
+        # drop at olddefconfig. GPIO_TANGIER is auto-selected by
+        # GPIO_MERRIFIELD; its assert proves the select took effect.
+        # See the chain comment above.
+        scripts/config --file "$CONFIG" \
+            -e GPIOLIB \
+            -e X86_EXTENDED_PLATFORM \
+            -e X86_PLATFORM_DEVICES \
+            -e X86_INTEL_MID \
+            -e GPIO_MERRIFIELD
+        ASSERT_SYMBOLS="CONFIG_GPIOLIB CONFIG_X86_EXTENDED_PLATFORM CONFIG_X86_PLATFORM_DEVICES CONFIG_X86_INTEL_MID CONFIG_GPIO_MERRIFIELD CONFIG_GPIO_TANGIER"
         ;;
 esac
 
