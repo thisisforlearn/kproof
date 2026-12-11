@@ -1,0 +1,27 @@
+REFERENCE ONLY — do not send this file. Send the two patch files
+directly (they are a numbered series):
+
+git send-email --to=axboe@kernel.dk \
+  --cc=linux-block@vger.kernel.org \
+  --cc=linux-kernel@vger.kernel.org \
+  patches/sbitmap-batch-fix.patch patches/sbitmap-kunit-test.patch
+
+Series summary (for your own reference when replying to reviews):
+
+[PATCH 1/2] sbitmap: fix batch allocation skipping last-bit-free word
+- __sbitmap_queue_get_batch() skips a word whose only free bit is
+  the last one; an empty depth=1 bitmap always returns 0.
+- Also fixes 1UL<<nr_tags UB at nr_tags == BITS_PER_LONG and the
+  shallow-depth allowances summing to shallow-1.
+- Fixes: (see patch file for the proven introducing commits)
+
+[PATCH 2/2] sbitmap: add KUnit tests for batch and shallow allocation
+- New lib/tests/sbitmap_kunit.c (7 cases) covering all three bugs.
+
+Testing (QEMU, KTAP serial evidence, run
+https://github.com/thisisforlearn/kproof/actions/runs/48759285163):
+- Kernel + test patch only:  # sbitmap: pass:2 fail:5 total:7
+  (tests bite on unfixed code)
+- Kernel + fix + test:       # sbitmap: pass:7 fail:0 total:7
+- checkpatch --strict: 0 errors on both patches;
+  git send-email --dry-run clean on the series.
