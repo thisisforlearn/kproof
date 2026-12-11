@@ -11,8 +11,9 @@
 # trigger packed from REPRO_BINARY (below) and drives the
 # kmemleak/slabinfo protocol itself. The gfs2 guest driver
 # (REPRO_SCRIPT=repro-gfs2.sh) instead unpacks the filesystem image
-# packed from IMAGE_GZ (below), creates/patches the on-disk leaf
-# structure itself, and triggers the readdir path with a plain ls.
+# packed from IMAGE_GZ (below), runs the static C leaf-patch helper
+# packed from GFS2_HELPER_BINARY (below) to locate/patch the leaf,
+# and triggers the readdir path with a plain ls.
 # No kernel modules are packed: the build installs no
 # modules into the staging tree and everything is built into the
 # kernel (see build-kernel.sh; the KUnit test CONFIG_SBITMAP_KUNIT_TEST
@@ -46,6 +47,14 @@
 #                     workflow; the guest gunzips it to /tmp). Pure
 #                     data: no ldd/static check (unlike REPRO_BINARY).
 #                     Unset/empty packs nothing (existing behavior).
+#   GFS2_HELPER_BINARY - optional static guest helper binary to pack
+#                     as /gfs2_patch_leaf (gfs2 leg: the compiled
+#                     ci/guest/gfs2_patch_leaf.c; mirrors REPRO_BINARY
+#                     but with a fixed guest name, since the gfs2
+#                     guest driver hard-codes that path). Must be
+#                     statically linked (same ldd check as
+#                     REPRO_BINARY). Unset/empty packs nothing
+#                     (existing behavior for non-gfs2 legs).
 set -euo pipefail
 
 : "${INITRAMFS_DIR:?INITRAMFS_DIR must be set}"
@@ -54,6 +63,7 @@ REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-sbitmap-kunit
 REPRO_BINARY="${REPRO_BINARY:-}"
 REPRO_BINARY_DEST="${REPRO_BINARY_DEST:-selinux_trigger}"
 IMAGE_GZ="${IMAGE_GZ:-}"
+GFS2_HELPER_BINARY="${GFS2_HELPER_BINARY:-}"
 EXTRA_REQUIRED_APPLETS="${EXTRA_REQUIRED_APPLETS:-}"
 BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
 
@@ -121,6 +131,20 @@ if [ -n "$REPRO_BINARY" ]; then
     # cannot run in the guest. The workflow compiles it `-static`.
     if command -v ldd >/dev/null 2>&1 && ldd "$REPRO_BINARY" 2>/dev/null | grep '=>' >/dev/null; then
         echo "::error::$REPRO_BINARY is dynamically linked; the guest has no libc. Rebuild with gcc -static." >&2
+        exit 1
+    fi
+fi
+if [ -n "$GFS2_HELPER_BINARY" ]; then
+    if [ ! -f "$GFS2_HELPER_BINARY" ]; then
+        echo "::error::$GFS2_HELPER_BINARY not found (compile ci/guest/gfs2_patch_leaf.c with gcc -static first)" >&2
+        exit 1
+    fi
+    # Same libc rule as REPRO_BINARY above: a dynamically linked
+    # helper cannot run in the guest. The workflow compiles it
+    # `-static`. Guest name is fixed (/gfs2_patch_leaf), so no dest
+    # validation is needed.
+    if command -v ldd >/dev/null 2>&1 && ldd "$GFS2_HELPER_BINARY" 2>/dev/null | grep '=>' >/dev/null; then
+        echo "::error::$GFS2_HELPER_BINARY is dynamically linked; the guest has no libc. Rebuild with gcc -static." >&2
         exit 1
     fi
 fi
@@ -197,6 +221,12 @@ if [ -n "$REPRO_BINARY" ]; then
     cp "$REPRO_BINARY" "$INITRAMFS_DIR/$REPRO_BINARY_DEST"
     chmod 0755 "$INITRAMFS_DIR/$REPRO_BINARY_DEST"
     echo "Packed guest helper $REPRO_BINARY as /$REPRO_BINARY_DEST"
+fi
+
+if [ -n "$GFS2_HELPER_BINARY" ]; then
+    cp "$GFS2_HELPER_BINARY" "$INITRAMFS_DIR/gfs2_patch_leaf"
+    chmod 0755 "$INITRAMFS_DIR/gfs2_patch_leaf"
+    echo "Packed guest helper $GFS2_HELPER_BINARY as /gfs2_patch_leaf"
 fi
 
 if [ -n "$IMAGE_GZ" ]; then

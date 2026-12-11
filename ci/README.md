@@ -105,7 +105,7 @@ hang, test not built-in), not that the tests failed.
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
-| `ci/scripts/repro-gfs2.sh` | GFS2 guest driver `/init` runs on gfs2 legs: 240 s watchdog, gunzips `/gfs2-image.gz`, creates a 120-file exhash dir, locates the `f000` leaf, verifies its header/`lf_depth`, patches one byte to 9, mounts ro and runs `timeout 20 ls -f /mnt/d`; done marker only if Phases A+B passed and ls returned (see **GFS2 lf_depth harness** below) |
+| `ci/scripts/repro-gfs2.sh` | GFS2 guest driver `/init` runs on gfs2 legs: 240 s watchdog, gunzips `/gfs2-image.gz`, creates a 120-file exhash dir, runs `/gfs2_patch_leaf` (static C helper, `ci/guest/gfs2_patch_leaf.c`) to locate the `f000` leaf, verify `lf_depth == 8` and patch one byte to 9, mounts ro and runs `timeout 20 ls -f /mnt/d`; done marker only if Phases A+B passed and ls returned (see **GFS2 lf_depth harness** below) |
 | `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior) |
 | `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters. `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
 | `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean>` — the KTAP signatures above, the SELinux leak gates below, and the GFS2 UBSAN/EIO gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact for history; see below.) |
@@ -333,18 +333,26 @@ identical on both legs; markers `GFS2-REPRO:`):**
   `f000`..`f119` (120 > ~80 stuffed capacity ⇒ exhash,
   `i_depth = 8`, dir size 2048 — verified via file count plus
   `stat` size, formatted and plain), sync, umount.
-- **Phase B:** `grep -aob f000` hits are aligned down to their
-  4096-byte blocks; each candidate must verify as a leaf
-  (magic `01161970`, type 6, format 600) with sane `lf_depth`
-  bytes (`00` + `00..08` at block+24). Among valid candidates
-  (journal copies of the same leaf are also hits) the **last**
-  is used — GFS2 lays the journal before the data blocks, so
-  the live leaf is the last copy; if this heuristic is ever
-  wrong the run fails loud on both legs (baseline: no UBSAN;
-  patched: `LS_RC=0`), never a false pass. One byte is patched:
-  `printf '\011' | dd ... seek=$((block+25))` — `lf_depth` is a
-  big-endian `__be16` at offset 24, so +25 is its low byte;
-  9 = `i_depth+1`. Re-read must log `LF_AFTER=0009`.
+- **Phase B:** the static C helper `/gfs2_patch_leaf`
+  (`ci/guest/gfs2_patch_leaf.c`, compiled `-static` in the
+  workflow and packed via `GFS2_HELPER_BINARY`) scans the image
+  in 4096-byte blocks for header-valid leaf blocks containing
+  `f000` (magic `01161970`, type 6, format 600), logs a
+  `CANDIDATE block=<n> lf_depth=<hex>` line per candidate, and
+  picks the **last** one — GFS2 lays the journal before the data
+  blocks, so the live leaf is the last copy (journal copies are
+  also candidates); if this heuristic is ever wrong the run
+  fails loud on both legs (baseline: no UBSAN; patched:
+  `LS_RC=0`), never a false pass. It requires `lf_depth == 8`
+  (= `i_depth` for the 4096-block exhash dir, Phase A stat 2048;
+  otherwise it errors `GFS2-HELPER-ERROR: ...` and does not
+  patch), then patches one byte at block+25 to 9 = `i_depth+1`
+  (`lf_depth` is a big-endian `__be16` at offset 24 in
+  `gfs2_ondisk.h`, so +25 is its low byte) and re-reads to log
+  `LF_AFTER=0009`. This replaced the earlier busybox
+  `grep -aob f000` + `dd`/`od` locate, which broke on CI run
+  48768468619 (`GREP_F000_RC=2`; see
+  `findings3/fix-gfs2-helper.md`).
 - **Phase C:** mount ro (`MOUNT_RO_RC=0`), drop_caches attempt,
   `timeout 20 ls -f /mnt/d` → `LS_RC=`; done marker only if
   Phases A+B passed and ls returned, then a guarded umount.
@@ -396,8 +404,10 @@ mkfs.gfs2 -p lock_nolock -b 4096 -j 1 -J 8 -O /tmp/gfs2.img
 gzip -9 -c /tmp/gfs2.img > /tmp/gfs2.img.gz
 # baseline leg (no patch; MUST trigger UBSAN + spin):
 APPLY_PATCH=false PATCH_FILES="" bash ci/scripts/build-kernel.sh
+gcc -static -O2 -o /tmp/gfs2_patch_leaf ci/guest/gfs2_patch_leaf.c
 REPRO_SCRIPT=$PWD/ci/scripts/repro-gfs2.sh IMAGE_GZ=/tmp/gfs2.img.gz \
-EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir grep cat wc sync stat ls dd od tr timeout touch tail dmesg" \
+GFS2_HELPER_BINARY=/tmp/gfs2_patch_leaf \
+EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir wc sync stat ls timeout touch tail dmesg" \
   bash ci/scripts/make-initramfs.sh
 bash ci/scripts/run-qemu.sh || true
 bash ci/scripts/check-log.sh serial.log expect-gfs2-crash
@@ -405,12 +415,14 @@ bash ci/scripts/check-log.sh serial.log expect-gfs2-crash
 # ... rebuild, then check with expect-gfs2-clean.
 ```
 
-**Assumptions to validate on first CI run:** (1) busybox
-`grep -aob` prints the byte offset of the match (not the line)
-and `od -An -tx1` works as used (both asserted/plausible for
-Ubuntu `busybox-static`; a wrong grep offset fails the Phase B
-header verification loudly, `LF_AFTER` never becomes 0009 on
-the live leaf, and both legs fail rather than false-pass).
+**Assumptions to validate on first CI run:** (1) ~~busybox
+`grep -aob` offset semantics / `od -An -tx1` form~~ — retired:
+Phase B no longer uses grep/dd/od at all (C helper scan; the old
+approach failed loud with `GREP_F000_RC=2` on run 48768468619).
+Remaining Phase-B risk is the helper's strict `lf_depth == 8`
+gate: if the live slot-0 leaf carries a smaller split depth, the
+helper errors without patching and both legs fail loud rather
+than false-pass (see `findings3/fix-gfs2-helper.md`).
 (2) The last-valid-candidate leaf heuristic (journal layout).
 (3) `mkfs.gfs2 -j 1 -J 8` on 64 MiB (manpage: `-j` default 1,
 `-J` minimum 8 MiB). (4) `UBSAN_SHIFT=y` survives

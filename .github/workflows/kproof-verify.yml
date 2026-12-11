@@ -281,6 +281,21 @@ jobs:
           # by the sized [65] array and pass HEX16-only checks.
           "$RUNNER_TEMP/selinux_trigger" 2>&1 | grep -q 'PAYLOAD-SUM16=0661'
 
+      # Static guest leaf-patch helper (gfs2 legs only):
+      # ci/guest/gfs2_patch_leaf.c scans the guest image in 4096-byte
+      # blocks, verifies the gfs2_leaf header, picks the LAST f000
+      # candidate, requires lf_depth==8 and patches block+25 to 9.
+      # It replaces the busybox grep/dd/od locate that broke with
+      # GREP_F000_RC=2 on run 48768468619. Compiled -static because
+      # the initramfs guest has no libc; packed as /gfs2_patch_leaf
+      # via GFS2_HELPER_BINARY in the initramfs step below.
+      - name: Compile GFS2 leaf-patch helper
+        if: ${{ matrix.driver == 'gfs2' }}
+        run: |
+          gcc -static -O2 -Wall -Wextra \
+            -o "$RUNNER_TEMP/gfs2_patch_leaf" ci/guest/gfs2_patch_leaf.c
+          ls -l "$RUNNER_TEMP/gfs2_patch_leaf"
+
       # GFS2 filesystem image (gfs2 legs only): a pristine 64MiB
       # lock_nolock image, gzipped for packing as /gfs2-image.gz.
       # The guest creates the exhash directory on it natively and
@@ -320,12 +335,15 @@ jobs:
             EXTRA_REQUIRED_APPLETS="mkdir grep cat wc sync" \
               bash ci/scripts/make-initramfs.sh
           elif [ "$JOB_DRIVER" = "gfs2" ]; then
-            # Guest driver + packed gfs2 image (/gfs2-image.gz);
-            # applets asserted are exactly what repro-gfs2.sh
-            # invokes (od reads the leaf header bytes guest-side).
+            # Guest driver + packed gfs2 image (/gfs2-image.gz) +
+            # static leaf-patch helper (/gfs2_patch_leaf, compiled
+            # above; Phase B locate/patch is the helper's job, so
+            # grep/dd/od/tr are no longer asserted); applets asserted
+            # are exactly what repro-gfs2.sh invokes.
             REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-gfs2.sh" \
             IMAGE_GZ="$RUNNER_TEMP/gfs2.img.gz" \
-            EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir grep cat wc sync stat ls dd od tr timeout touch tail dmesg" \
+            GFS2_HELPER_BINARY="$RUNNER_TEMP/gfs2_patch_leaf" \
+            EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir wc sync stat ls timeout touch tail dmesg" \
               bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh

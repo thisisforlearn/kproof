@@ -18,22 +18,26 @@
 #     directory converts to exhash with i_depth=8 / size 2048 at
 #     4096-byte blocks -- findings3/gfs2-fix.md SS4.2), verify count
 #     and stat size, sync, umount. Any failure sets the fail flag.
-#   Phase B (locate + patch, only if Phase A passed): find the leaf
-#     block holding f000 via `grep -aob f000`, align the hit down to
-#     its 4096-byte block, and verify the gfs2_leaf header there
-#     (magic 01161970, type 6/LF, format 600) plus a sane lf_depth
-#     (bytes +24..25 = 0000..0008; i_depth is 8 so lf_depth <= 8 on a
-#     kernel-written leaf -- see the SS4.3 locator asserts in
-#     findings3/gfs2-fix.md). Journal copies of the same leaf are
-#     also hits; among header-valid candidates the LAST (largest
-#     offset) is used -- GFS2 lays the journal out before the data
-#     blocks the allocator hands out, so the live leaf is the last
-#     copy (findings3/fix-gfs2-harness.md, leaf-locate risks). Then
-#     patch exactly one byte: lf_depth low byte at block+25
-#     (offsetof lf_depth = 24, big-endian __be16, so +24 is the 00
-#     high byte and +25 holds the value) from <=8 to 9 = i_depth+1,
-#     and re-read to log LF_AFTER=0009. If no header-valid leaf is
-#     found or the re-read differs, FAIL LOUD and do not mount ro --
+#   Phase B (locate + patch, only if Phase A passed): run the static
+#     C helper /gfs2_patch_leaf (ci/guest/gfs2_patch_leaf.c, compiled
+#     -static in the workflow and packed by make-initramfs.sh via
+#     GFS2_HELPER_BINARY) on $IMG. The helper scans the image in
+#     4096-byte blocks, keeps header-valid gfs2_leaf blocks whose
+#     bytes contain "f000" (magic 01161970, type 6/LF, format 600),
+#     chooses the LAST candidate (largest offset; journal copies of
+#     the same leaf precede the live leaf -- GFS2 lays the journal
+#     out before the data blocks, findings3/fix-gfs2-harness.md
+#     leaf-locate risks), requires lf_depth == 8 (i_depth for the
+#     4096-block exhash dir Phase A proved via stat size 2048),
+#     patches its low byte at block+25 (offsetof lf_depth = 24,
+#     big-endian __be16 verified in linux/include/uapi/linux/
+#     gfs2_ondisk.h:339-343, so +24 is the 00 high byte) from 8 to
+#     9 = i_depth+1, and re-reads to log LF_AFTER=0009; it also logs
+#     LEAF_BLOCK=/LEAF_OFFSET=, LF_BEFORE= and per-candidate lines.
+#     This replaces the old busybox `grep -aob f000` + dd/od locate,
+#     which broke on CI run 48768468619 (GREP_F000_RC=2 -- busybox
+#     grep lacks working -aob there; findings3/fix-gfs2-helper.md).
+#     On helper failure (nonzero rc) FAIL LOUD and do not mount ro --
 #     patching the wrong block/depth assumptions would prove nothing.
 #   Phase C (trigger, only if A+B passed): loop-mount ro, log
 #     MOUNT_RO_RC=0, drop_caches attempt, `timeout 20 ls -f /mnt/d`
@@ -62,15 +66,16 @@
 # NOTE: busybox ash; use `set -u` only (no set -e), as in
 # repro-selinux-leak.sh, so a failed mount cannot take the driver
 # down before it logs and powers off. Busybox applets used beyond
-# shell builtins: gunzip mount umount losetup mknod mkdir grep cat
-# wc sync stat ls dd od tr timeout touch dmesg sleep poweroff
-# printf (od asserted host-side via EXTRA_REQUIRED_APPLETS for this
-# leg; all are in make-initramfs.sh's symlink superset).
+# shell builtins: gunzip mount umount losetup mknod mkdir wc sync
+# stat ls timeout touch tail dmesg sleep poweroff printf (asserted
+# host-side via EXTRA_REQUIRED_APPLETS for this leg; all are in
+# make-initramfs.sh's symlink superset). Phase B needs no grep/dd/od:
+# the static helper binary /gfs2_patch_leaf does the scan/patch.
 #
 # Watchdog budget (240s; host QEMU_TIMEOUT=900 in the workflow
 # covers boot plus this): gunzip + 120 touches with journal commits
-# under TCG, a grep over a 64MiB image, and (patched leg) a fast
-# EIO -- all well inside 240s of guest time. On the baseline leg
+# under TCG, a helper scan over a 64MiB image, and (patched leg) a
+# fast EIO -- all well inside 240s of guest time. On the baseline leg
 # the watchdog is the terminator by design (see Phase C).
 set -u
 
@@ -105,11 +110,6 @@ mount -t proc proc /proc 2>/dev/null || log "mount proc failed"
 mount -t sysfs sysfs /sys 2>/dev/null || log "mount sysfs failed"
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || log "mount devtmpfs failed"
 mkdir -p /mnt /tmp 2>/dev/null || log "mkdir mountpoints failed"
-
-# Read $2 hex bytes at byte offset $1 of $IMG as one hex string.
-read_hex() {
-    dd if="$IMG" bs=1 skip="$1" count="$2" 2>/dev/null | od -An -tx1 | tr -d ' \n'
-}
 
 # Loop-mount $IMG on /mnt. $1 = extra mount options ("" rw, "ro").
 # Sets LOOP_DEV/LOOP_USED for the matching unmount; returns the
@@ -266,53 +266,22 @@ if [ "$FAIL" -ne 0 ]; then
     log "PHASE_B_SKIPPED (Phase A failed)"
 else
     log "PHASE_B_BEGIN"
-    grep -aob 'f000' "$IMG" > /tmp/hits.txt 2>/dev/null
-    _grep_rc=$?
-    log "GREP_F000_RC=$_grep_rc"
-    _leaf_block=""
-    _leaf_lf_before=""
-    while IFS= read -r _hit; do
-        [ -n "$_hit" ] || continue
-        _off=${_hit%%:*}
-        case "$_off" in
-            ''|*[!0-9]*) continue ;;
-        esac
-        _block=$(((_off / 4096) * 4096))
-        _magic=$(read_hex "$_block" 4)
-        _type=$(read_hex $((_block + 4)) 4)
-        _format=$(read_hex $((_block + 16)) 4)
-        _lf=$(read_hex $((_block + 24)) 2)
-        _valid=0
-        if [ "$_magic" = "01161970" ] && [ "$_type" = "00000006" ] && [ "$_format" = "00000258" ]; then
-            case "$_lf" in
-                000[0-8]) _valid=1 ;;
-            esac
-        fi
-        log "CANDIDATE hit=$_off block=$_block magic=$_magic type=$_type format=$_format lf_depth=$_lf valid=$_valid"
-        if [ "$_valid" -eq 1 ]; then
-            _leaf_block="$_block"
-            _leaf_lf_before="$_lf"
-        fi
-    done < /tmp/hits.txt
-    if [ -z "$_leaf_block" ]; then
-        note_fail "no header-valid leaf block found via f000 hits (wrong block/depth assumptions; see CANDIDATE lines)"
+    # Static C helper (packed as /gfs2_patch_leaf by make-initramfs.sh
+    # via GFS2_HELPER_BINARY; see header): scans $IMG in 4096-byte
+    # blocks, verifies leaf headers, chooses the LAST f000 candidate,
+    # requires lf_depth==8, patches block+25 to 9, re-reads and logs
+    # CANDIDATE/LEAF_BLOCK=/LF_BEFORE=/LF_AFTER= (the tokens
+    # check-log.sh greps). Replaces the broken busybox grep/dd/od
+    # locate (GREP_F000_RC=2 on run 48768468619). Helper output goes
+    # straight to the console (helper errors to stderr, merged here).
+    if [ ! -x /gfs2_patch_leaf ]; then
+        note_fail "/gfs2_patch_leaf missing/not executable (helper compile/pack step did not pack it?)"
     else
-        log "LEAF_BLOCK=$_leaf_block"
-        log "LF_BEFORE=$_leaf_lf_before"
-        # Patch the low byte of the big-endian __be16 lf_depth at
-        # block+25 (offsetof=24; +24 is the 00 high byte): 9 =
-        # i_depth(8)+1, exactly the deterministic underflow case.
-        printf '\011' | dd of="$IMG" bs=1 seek=$((_leaf_block + 25)) count=1 conv=notrunc 2>/dev/null
-        _patch_rc=$?
-        log "PATCH_RC=$_patch_rc seek=$((_leaf_block + 25))"
-        sync 2>/dev/null || true
-        _lf_after=$(read_hex $((_leaf_block + 24)) 2)
-        log "LF_AFTER=$_lf_after"
-        if [ "$_patch_rc" -ne 0 ]; then
-            note_fail "dd patch failed rc=$_patch_rc"
-        fi
-        if [ "$_lf_after" != "0009" ]; then
-            note_fail "LF_AFTER=$_lf_after, expected 0009 (patch byte did not land; printf/dd syntax or wrong block)"
+        /gfs2_patch_leaf "$IMG" 2>&1
+        _helper_rc=$?
+        log "GFS2_HELPER_RC=$_helper_rc"
+        if [ "$_helper_rc" -ne 0 ]; then
+            note_fail "gfs2_patch_leaf failed rc=$_helper_rc (see GFS2-HELPER-ERROR / CANDIDATE lines above)"
         fi
     fi
     log "PHASE_B_END fail=$FAIL"
@@ -331,7 +300,7 @@ else
         note_fail "ro mount of patched gfs2 image failed rc=$_mount_ro_rc"
     else
         log "MOUNT_RO_OK"
-        echo 3 > /proc/drop_caches 2>/dev/null
+        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
         log "DROP_CACHES_RC=$?"
         timeout 20 ls -f /mnt/d > /tmp/ls.out 2>&1
         LS_RC=$?
