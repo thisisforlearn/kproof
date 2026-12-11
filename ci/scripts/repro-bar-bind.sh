@@ -109,7 +109,9 @@ case "$DEVHINT" in
 esac
 
 # Matrix key -> sysfs PCI driver name. intel-ish is the harness key;
-# the driver's .name is KBUILD_MODNAME = intel-ish-ipc
+# the driver's .name is KBUILD_MODNAME (composite intel-ish-ipc in
+# drivers/hid/intel-ish-hid/Makefile; kbuild may render it with
+# underscores, so resolve against the registered name below).
 # (drivers/hid/intel-ish-hid/ipc/pci-ish.c:469-472, probe ish_probe).
 case "$DRIVER_KEY" in
     m_can_pci)   SYS_DRIVER=m_can_pci ;;
@@ -119,6 +121,16 @@ case "$DRIVER_KEY" in
         log "ERROR: kproof_driver must be m_can_pci, intel-ish or dw_mmc_pci (got '$DRIVER_KEY')"
         poweroff -f; exit 1 ;;
 esac
+# Resolve hyphen/underscore rendering of the registered driver name.
+if [ ! -d "/sys/bus/pci/drivers/$SYS_DRIVER" ]; then
+    for _cand in intel_ish_ipc intel_ish_hid_ipc; do
+        if [ -d "/sys/bus/pci/drivers/$_cand" ]; then
+            log "driver name resolved: $SYS_DRIVER -> $_cand"
+            SYS_DRIVER="$_cand"
+            break
+        fi
+    done
+fi
 log "params: driver_key=$DRIVER_KEY sys_driver=$SYS_DRIVER bar=$BAR off=0x$_offhex devhint=$DEVHINT"
 
 # --- preflight -------------------------------------------------------------
