@@ -59,17 +59,16 @@
 // All errors go to stderr prefixed "GFS2-HELPER-ERROR: " and exit
 // nonzero. Exit 0 only on successful patch + verify.
 //
-// Validation gate (per the Phase-B redesign spec): the chosen
-// leaf's lf_depth must be exactly 8 -- i_depth for a 4096-byte-block
-// exhash directory whose stat size is 2048 (Phase A verifies the
-// 2048 size; BIT(8)*8 == 2048). If it is not 8, exit nonzero
-// WITHOUT patching: patching a block whose depth does not match
-// the proven i_depth could land the 9 in the wrong leaf. NOTE
-// (documented discrepancy, see findings3/fix-gfs2-helper.md): the
-// earlier harness (fix-gfs2-harness.md SS4) accepted any sane
-// 0000..0008 because a split slot-0 leaf could carry a smaller
-// depth; this strict ==8 gate is the specified behaviour and
-// fails loud (no patch, no mount) if that assumption is wrong.
+// Validation gate: the chosen leaf's lf_depth must be <= 8 --
+// i_depth for a 4096-byte-block exhash directory whose stat size
+// is 2048 (Phase A verifies the 2048 size; BIT(8)*8 == 2048).
+// Shallow leaves legitimately carry lf_depth < i_depth (run
+// 48768468619: the live f000 leaf carries lf_depth=0001 covering
+// all 120 files), so any depth in 0000..0008 is accepted and
+// patched to 9 (i_depth+1), which is exactly the underflow the
+// kernel fix rejects. A depth > 8 means the chosen block is not
+// the leaf Phase A proved (i_depth=8), so exit nonzero WITHOUT
+// patching rather than patching the wrong block.
 
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
@@ -238,11 +237,11 @@ int main(int argc, char **argv)
 	printf("LF_BEFORE=%04x\n", chosen_depth);
 	fflush(stdout);
 
-	if (chosen_depth != EXPECTED_LF_DEPTH) {
+	if (chosen_depth > EXPECTED_LF_DEPTH) {
 		close(fd);
 		fprintf(stderr,
 			"GFS2-HELPER-ERROR: chosen leaf at block=%" PRIu64
-			" has lf_depth=%04x, expected %04x (i_depth=8); "
+			" has lf_depth=%04x, expected <= %04x (i_depth=8); "
 			"not patching\n",
 			chosen_block, chosen_depth, EXPECTED_LF_DEPTH);
 		fflush(stderr);
