@@ -22,19 +22,25 @@
 #   INITRAMFS_IMAGE - path to the initramfs cpio.gz
 #
 # Optional environment:
-#   KPROOF_DRIVER   - matrix driver key (m_can_pci|intel-ish|dw_mmc_pci);
+#   KPROOF_DRIVER   - matrix driver key (m_can_pci|sbitmap|dw_mmc_pci);
 #                     forwarded as kproof_driver= on the kernel cmdline
-#   KPROOF_BAR      - decimal BAR index (0|2 in the matrix); forwarded
+#                     when set (the sbitmap guest finisher needs no
+#                     cmdline parameters and ignores the token)
+#   KPROOF_BAR      - decimal BAR index (0|2 in the BAR matrix); forwarded
 #                     as kproof_bar=
 #   KPROOF_OFF      - fault offset within the BAR cookie, hex with 0x
-#                     prefix (0x00|0x38|0x70 in the matrix); forwarded
+#                     prefix (0x00|0x38|0x70 in the BAR matrix); forwarded
 #                     as kproof_off=
 #   KPROOF_DEVHINT  - ne2k|piix3-ide; forwarded as kproof_devhint=
 #                     Each KPROOF_* token is appended to -append only
-#                     when set (and validated: driver/devhint are
-#                     [a-z0-9_-], bar is decimal, off is hex -- anything
-#                     else is a harness bug and fails loudly here rather
-#                     than reaching the guest cmdline unquoted).
+#                     when its env var is set AND non-empty (validated:
+#                     driver/devhint are [a-z0-9_-], bar is decimal, off
+#                     is hex -- anything else is a harness bug and
+#                     fails loudly here rather than reaching the guest
+#                     cmdline unquoted). The sbitmap matrix legs omit
+#                     KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT entirely, so
+#                     no (empty) kproof_bar=/kproof_off=/kproof_devhint=
+#                     tokens are ever emitted for them.
 #   SERIAL_LOG      - serial console log (default: ./serial.log; truncated
 #                     to empty at startup so a stale log from an earlier
 #                     run can never be evaluated)
@@ -70,6 +76,9 @@ QEMU_EXTRA_D="${QEMU_EXTRA_D:-}"
 # environment. Values are validated character-by-character before being
 # interpolated into the single -append string, so no quoting/escaping
 # hazard reaches QEMU (the workflow matrix supplies fixed simple tokens).
+# Each addition below is guarded on its env var being non-empty, so an
+# unset/empty matrix value emits no token at all (never an empty
+# `kproof_bar=` etc.); see the header for the sbitmap case.
 KPROOF_APPEND=""
 if [ -n "${KPROOF_DRIVER:-}" ]; then
     case "$KPROOF_DRIVER" in

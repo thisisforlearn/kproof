@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Build an x86_64 kernel for the generic PCI BAR-bind QEMU reproducer
-# (matrix drivers: m_can_pci, intel-ish, dw_mmc_pci; see ci/README.md).
+# Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
+# m_can_pci, sbitmap, dw_mmc_pci; see ci/README.md). The current workflow
+# matrix is sbitmap-only (KUnit, two-leg); the BAR-bind cases are kept
+# for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | intel-ish | dw_mmc_pci (selects the
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci (selects the
 #                     config symbols forced =y below; fail-loud otherwise)
 #
 # Only the bzImage is built. The guest loads no modules (everything the
@@ -20,54 +22,71 @@
 #
 # Optional environment:
 #   PATCH_DIR     - directory holding *.patch (default: $GITHUB_WORKSPACE/patches)
-#   APPLY_PATCH   - "true" to apply the single patch named by PATCH_FILE
-#                   (default: false)
-#   PATCH_FILE    - exactly one patch to apply when APPLY_PATCH=true:
-#                   a path relative to PATCH_DIR (e.g.
-#                   m-can-bar-fix.patch) or absolute. There is no
-#                   glob-all fallback: a patched job must apply ONLY its
-#                   matrix driver's patch (patches/ holds several patches
-#                   for different drivers), and APPLY_PATCH=true without
-#                   a resolvable PATCH_FILE is a harness bug (zero-patch
-#                   guard retained).
+#   PATCH_FILES   - space-separated patch basenames under PATCH_DIR,
+#                   applied in the given order (an absolute path token
+#                   is also accepted). Order matters for multi-patch
+#                   legs, e.g. the sbitmap patched leg is
+#                   "sbitmap-batch-fix.patch sbitmap-kunit-test.patch"
+#                   (fix [1/2] first, tests [2/2] second). There is no
+#                   glob-all fallback: a job must apply ONLY its matrix
+#                   leg's patches (patches/ holds several patches for
+#                   different drivers). A non-empty PATCH_FILES is
+#                   always applied in order.
+#   APPLY_PATCH   - "true" requires a non-empty PATCH_FILES (zero-patch
+#                   guard retained: APPLY_PATCH=true with an empty list
+#                   fails loud, as does any listed file that is missing
+#                   -- the error names the missing file). The workflow
+#                   sets APPLY_PATCH=true on BOTH sbitmap legs (the
+#                   baseline leg applies the test patch alone); the
+#                   matrix `apply_patch` flag is a separate, workflow-
+#                   local discriminator for patched-vs-baseline naming,
+#                   checkpatch, and checker-mode selection.
 #   JOBS          - parallel build jobs (default: nproc)
 set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|intel-ish|dw_mmc_pci)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|intel-ish|dw_mmc_pci) ;;
+    m_can_pci|sbitmap|dw_mmc_pci) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|intel-ish|dw_mmc_pci)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci)" >&2
         exit 1
         ;;
 esac
 
 PATCH_DIR="${PATCH_DIR:-${GITHUB_WORKSPACE:-$PWD}/patches}"
 APPLY_PATCH="${APPLY_PATCH:-false}"
-PATCH_FILE="${PATCH_FILE:-}"
+PATCH_FILES="${PATCH_FILES:-}"
 JOBS="${JOBS:-$(nproc)}"
 
 cd "$LINUX_DIR"
 
-if [ "$APPLY_PATCH" = "true" ]; then
-    if [ -z "$PATCH_FILE" ]; then
-        echo "::error::APPLY_PATCH=true but PATCH_FILE is not set (patched jobs apply exactly the matrix driver's single patch; no glob-all fallback)" >&2
-        exit 1
-    fi
-    case "$PATCH_FILE" in
-        /*) patch="$PATCH_FILE" ;;
-        *)  patch="$PATCH_DIR/$PATCH_FILE" ;;
-    esac
-    if [ ! -f "$patch" ]; then
-        echo "::error::PATCH_FILE=$PATCH_FILE not found at $patch (patched leg with no patch is a harness bug)" >&2
-        exit 1
-    fi
-    echo "Applying $patch"
-    # Kernel patches are expected in git format-patch / git diff format.
-    git apply --verbose "$patch"
+# Zero-patch guard (retained from the single-PATCH_FILE form): a job
+# that expects patches (APPLY_PATCH=true) must name at least one, and
+# every named file must exist -- the error names the missing file. No
+# glob-all fallback: patches/ holds patches for several drivers, and
+# each leg must apply only its own, in the given order.
+if [ "$APPLY_PATCH" = "true" ] && [ -z "${PATCH_FILES//[[:space:]]/}" ]; then
+    echo "::error::APPLY_PATCH=true but PATCH_FILES is empty (jobs that expect patches must list them explicitly, in order; no glob-all fallback)" >&2
+    exit 1
+fi
+if [ -n "${PATCH_FILES//[[:space:]]/}" ]; then
+    for patch_file in $PATCH_FILES; do
+        case "$patch_file" in
+            /*) patch="$patch_file" ;;
+            *)  patch="$PATCH_DIR/$patch_file" ;;
+        esac
+        if [ ! -f "$patch" ]; then
+            echo "::error::PATCH_FILES entry '$patch_file' not found at $patch (missing patch file; leg with a named-but-absent patch is a harness bug)" >&2
+            exit 1
+        fi
+        echo "Applying $patch"
+        # Kernel patches are expected in git format-patch / git diff format.
+        git apply --verbose "$patch"
+    done
+    unset patch_file patch
 fi
 
 mkdir -p "$BUILD_DIR"
@@ -78,24 +97,29 @@ CONFIG="$BUILD_DIR/.config"
 # (audit M2/M3). Every symbol below is forced/kept built-in and asserted
 # `=y` after olddefconfig.
 #
-# The matrix driver must be BUILT IN (=y, never =m): the guest loads no
-# modules, and the driver must be registered at boot so the guest can
-# force-bind it via driver_override (a module would need modprobe +
-# module packing, neither of which this harness does).
+# The matrix driver/test must be BUILT IN (=y, never =m): the guest
+# loads no modules. For the BAR-bind drivers the driver must be
+# registered at boot so the guest can force-bind it via
+# driver_override; for sbitmap the built-in KUnit cases must run
+# during boot initcalls so KTAP reaches the serial log before /init
+# (a module would need modprobe + module packing, neither of which
+# this harness does).
 #
-# Per-driver Kconfig chains (verified in-tree, see findings3/fix-bar-harness.md):
+# Per-driver Kconfig chains (verified in-tree, see findings3/fix-bar-harness.md
+# and findings3/fix-sbitmap-patch.md):
 #   m_can_pci: CAN_M_CAN_PCI depends on PCI only
 #     (drivers/net/can/m_can/Kconfig:11-13), inside `if CAN_M_CAN`
 #     (menuconfig CAN_M_CAN selects CAN_RX_OFFLOAD, :2-4), itself inside
 #     `if CAN_DEV` (drivers/net/can/Kconfig:23; CAN_DEV depends on CAN,
 #     net/can/Kconfig menuconfig CAN). Force CAN/CAN_DEV/CAN_M_CAN too.
-#   intel-ish: INTEL_ISH_HID depends on X86
-#     (drivers/hid/intel-ish-hid/Kconfig:5-8); its menu requires
-#     (X86_64 || COMPILE_TEST) && PCI (:3), so no COMPILE_TEST is needed
-#     on x86_64. The menu is sourced inside `if HID`
-#     (drivers/hid/Kconfig:1556) and HID/HID_SUPPORT depend on INPUT
-#     (:5-18). Force INPUT/HID_SUPPORT/HID too. Driver .name is
-#     KBUILD_MODNAME = intel-ish-ipc (ipc/pci-ish.c:469-472).
+#   sbitmap: SBITMAP_KUNIT_TEST (lib/Kconfig.debug hunk of
+#     patches/sbitmap-kunit-test.patch) is a tristate depending on KUNIT
+#     and selecting SBITMAP. Force KUNIT + SBITMAP_KUNIT_TEST (+ SBITMAP
+#     explicitly, as in the patch's CI fragment). Both must be built-in
+#     (=y, never =m): built-in KUnit cases run during boot initcalls
+#     before /init (that is what puts KTAP in the serial log), and
+#     __sbitmap_queue_get_batch() is not exported, so a modular test
+#     could not even link to it.
 #   dw_mmc_pci: MMC_DW_PCI depends on MMC_DW && PCI
 #     (drivers/mmc/host/Kconfig:871-873), but MMC_DW depends on
 #     ARC||ARM||ARM64||MIPS||RISCV||CSKY||COMPILE_TEST (:804-806) --
@@ -134,13 +158,12 @@ case "$KPROOF_DRIVER" in
             -e CAN_M_CAN_PCI
         ASSERT_SYMBOLS="CONFIG_CAN CONFIG_CAN_DEV CONFIG_CAN_M_CAN CONFIG_CAN_M_CAN_PCI"
         ;;
-    intel-ish)
+    sbitmap)
         scripts/config --file "$CONFIG" \
-            -e INPUT \
-            -e HID_SUPPORT \
-            -e HID \
-            -e INTEL_ISH_HID
-        ASSERT_SYMBOLS="CONFIG_INPUT CONFIG_HID_SUPPORT CONFIG_HID CONFIG_INTEL_ISH_HID"
+            -e KUNIT \
+            -e SBITMAP \
+            -e SBITMAP_KUNIT_TEST
+        ASSERT_SYMBOLS="CONFIG_KUNIT CONFIG_SBITMAP CONFIG_SBITMAP_KUNIT_TEST"
         ;;
     dw_mmc_pci)
         scripts/config --file "$CONFIG" \

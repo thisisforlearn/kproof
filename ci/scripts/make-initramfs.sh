@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Pack a minimal busybox initramfs plus the generic guest reproducer
-# driver (repro-bar-bind.sh -> /repro-bar-bind.sh; /init runs it).
+# Pack a minimal busybox initramfs plus the sbitmap KUnit guest
+# finisher (repro-sbitmap-kunit.sh -> /repro-sbitmap-kunit.sh; /init
+# runs it). The finisher does no triggering: the built-in KUnit cases
+# already ran during boot initcalls, before /init, so this script only
+# proves the guest reached /init and powers off.
 # No kernel modules are packed: the build installs no
-# modules into the staging tree and every device on the
-# repro path is built into the kernel (see build-kernel.sh; the matrix
-# driver is built-in =y, so there is no module to pack or load).
+# modules into the staging tree and everything is built into the
+# kernel (see build-kernel.sh; the KUnit test CONFIG_SBITMAP_KUNIT_TEST
+# is built-in =y, so there is no module to pack or load).
 #
 # Required environment:
 #   INITRAMFS_DIR   - staging directory for the initramfs contents
@@ -14,13 +17,14 @@
 # Optional environment:
 #   INITRAMFS_IMAGE - output image (default: <INITRAMFS_DIR>.cpio.gz)
 #   BUSYBOX         - static busybox binary (default: first busybox in PATH)
-#   REPRO_SCRIPT    - guest reproducer driver
-#                     (default: repro-bar-bind.sh next to this file)
+#   REPRO_SCRIPT    - guest finisher script
+#                     (default: repro-sbitmap-kunit.sh next to this
+#                     file; packed as /repro-sbitmap-kunit.sh)
 set -euo pipefail
 
 : "${INITRAMFS_DIR:?INITRAMFS_DIR must be set}"
 INITRAMFS_IMAGE="${INITRAMFS_IMAGE:-${INITRAMFS_DIR%/}.cpio.gz}"
-REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-bar-bind.sh}"
+REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-sbitmap-kunit.sh}"
 BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
 
 # Fail if the output image resolves inside the staging directory: the
@@ -86,14 +90,14 @@ chmod 0755 "$INITRAMFS_DIR/bin/busybox"
 # Verify the critical applets the guest actually uses exist in this
 # busybox; a blind symlink to a missing applet only fails inside the
 # guest (audit M6). The required set below is exactly the set of
-# external commands repro-bar-bind.sh + the /init wrapper invoke
-# (grep the driver): mount (pseudo-fs), sleep (watchdog + settle),
-# poweroff (watchdog/exit), ls (failure listings), printf (marker
-# logging; also a shell builtin), cat (/proc/cmdline + sysfs reads),
-# basename + readlink (device/driver names), setsid (bind child
-# session), sh (the bind child shell itself). No f2fs/overlay tools
-# (gunzip/losetup/cp/mkdir/...) are used by the BAR-bind guest.
-required_applets="sh mount sleep poweroff ls printf cat basename readlink setsid"
+# external commands repro-sbitmap-kunit.sh + the /init wrapper invoke
+# (grep the guest script): mount (pseudo-fs), sleep (watchdog),
+# poweroff (watchdog/exit), printf (marker logging; also a shell
+# builtin), sh (the #!/bin/sh interpreter for /init and the finisher).
+# The finisher needs no setsid/child shell (nothing in the guest can
+# oops -- the KUnit cases already ran before /init), no cat/ls/basename
+# (no cmdline/sysfs parsing), and no other tools.
+required_applets="sh mount sleep poweroff printf"
 if ! applet_list="$("$BUSYBOX" --list 2>/dev/null)"; then
     applet_list="$("$BUSYBOX" --list-full 2>/dev/null)" || {
         echo "::error::could not list applets from $BUSYBOX (--list and --list-full both failed)" >&2
@@ -127,20 +131,22 @@ do
     ln -sf busybox "$INITRAMFS_DIR/bin/$applet"
 done
 
-cp "$REPRO_SCRIPT" "$INITRAMFS_DIR/repro-bar-bind.sh"
-chmod 0755 "$INITRAMFS_DIR/repro-bar-bind.sh"
+cp "$REPRO_SCRIPT" "$INITRAMFS_DIR/repro-sbitmap-kunit.sh"
+chmod 0755 "$INITRAMFS_DIR/repro-sbitmap-kunit.sh"
 
 cat > "$INITRAMFS_DIR/init" <<'EOF'
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# PID 1: mount the pseudo filesystems, run the reproducer, then power off.
+# PID 1: mount the pseudo filesystems, run the guest finisher, then
+# power off. (The sbitmap KUnit KTAP output was already emitted during
+# boot initcalls, before this /init started.)
 export PATH=/bin
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/sh /repro-bar-bind.sh
-echo "KPROOF-REPRO: init wrapper: reproducer returned, powering off"
+/bin/sh /repro-sbitmap-kunit.sh
+echo "KPROOF-REPRO: init wrapper: guest finisher returned, powering off"
 poweroff -f
 EOF
 chmod 0755 "$INITRAMFS_DIR/init"

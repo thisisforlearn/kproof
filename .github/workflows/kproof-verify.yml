@@ -1,35 +1,42 @@
 name: kproof kernel verify
 
-# kproof: boots a freshly built mainline kernel in QEMU and runs the
-# generic BAR-bind guest reproducer (busybox shell force-binding a
-# built-in PCI driver via driver_override to a QEMU PCI device whose
-# target BAR is an I/O port -- the "raw readl on a pcim_iomap I/O-port
-# cookie" bug class, findings2/pci-bar-pattern.md), then checks the
-# serial console:
-#   baseline (no patch): must page-fault at a RIP matching the matrix
-#            driver's rip_re, within 30 lines of the BUG header, with
-#            CR2 == BAR port + 0x10000 + fault offset
-#   patched  (exactly the matrix driver's patch in patches/ applied):
-#            the probe must reject the non-MEM BAR before iomapping
-#            (bind rc != 0), no oops, and the reproducer must complete
+# kproof: boots a freshly built mainline kernel in QEMU and proves the
+# sbitmap batch/shallow fix (patches/sbitmap-batch-fix.patch [1/2]) with
+# its KUnit tests (patches/sbitmap-kunit-test.patch [2/2]), two legs:
+#   baseline (test patch ONLY): the KUnit cases must FAIL on unfixed
+#            code (checker mode expect-kunit-fail) -- this proves the
+#            tests bite. The guest still boots to /init and finishes.
+#   patched  (fix patch THEN test patch, in that order): all sbitmap
+#            KUnit cases must PASS (checker mode expect-kunit-pass).
+# The tests are built in (=y), so they run during boot initcalls,
+# before /init: their KTAP output is already in the serial log when
+# the minimal guest finisher (ci/scripts/repro-sbitmap-kunit.sh) runs
+# and powers off. See ci/README.md and findings3/fix-sbitmap-harness.md.
 #
-# Matrix: 3 drivers x {baseline, patched} = 6 jobs (fail-fast: false),
-# named "<driver> baseline|patched". Per-driver values (config symbol,
-# BAR, fault offset, QEMU target device hint, RIP regex, patch file)
-# are verified in-tree; see findings3/fix-bar-harness.md and ci/README.md.
-# The historically-green intel-qep patch (patches/intel-qep-bar-fix.patch)
-# remains in patches/ for reference but is NOT part of this matrix; its
-# guest driver (ci/scripts/repro-intel-qep.sh) is likewise unreferenced
-# by this workflow.
+# Matrix: driver=sbitmap x {baseline, patched} = 2 jobs
+# (fail-fast: false), named "sbitmap baseline|patched". The matrix
+# `apply_patch` flag is the patched-vs-baseline discriminator (job
+# naming, checkpatch gating, checker mode); the ordered patch list
+# actually applied by build-kernel.sh is the matrix `patch_files`
+# string, passed as PATCH_FILES (both legs apply patches -- the
+# baseline leg applies the test patch alone). Patch order matters on
+# the patched leg: fix first, tests second.
+#
+# The earlier generic PCI BAR-bind matrix is retired from this
+# workflow (its last driver, intel-ish, is superseded by sbitmap; see
+# findings3/fix-sbitmap-harness.md). Its guest driver
+# (ci/scripts/repro-bar-bind.sh), its checker modes
+# (expect-crash/expect-clean in ci/scripts/check-log.sh), and its
+# patches remain in the tree for history, unreferenced here.
 #
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
 #
-# Config note (honest scope): build-kernel.sh enables the matrix driver
-# (and its Kconfig parents) as built-ins (=y, never =m; COMPILE_TEST=y
-# only for dw_mmc_pci, whose MMC_DW dependency is arch-restricted). The
-# guest loads no modules, so the driver must be registered at boot for
-# the driver_override bind to work.
+# Config note (honest scope): build-kernel.sh forces KUNIT=y,
+# SBITMAP=y and SBITMAP_KUNIT_TEST=y for the sbitmap leg (asserted =y
+# after olddefconfig). Built-in is mandatory, not =m: the cases run
+# at boot before /init, the guest loads no modules, and
+# __sbitmap_queue_get_batch() is not exported for a modular test.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
@@ -54,30 +61,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # NOTE: m_can_pci / dw_mmc_pci entries were removed after
-          # run 48750015066: both probes exit before any BAR access
-          # on a foreign bind (m_can: missing bosch,mram-cfg fwnode
-          # -EINVAL; dw_mmc: platform-data bus-speed -EINVAL), so no
-          # baseline fault is reachable via driver_override. Their
-          # patches are archived in patches/archive/ (findings3/).
-          # intel-ish (sysfs driver intel-ish-ipc): BAR0 IO + INTx (ne2k_pci),
-          # IPC_REG_HOST_COMM read at offset 0x38. RIP: ish_reg_read (inline,
-          # ipc.c:30-35) <- ish_set_host_rdy (ipc.c:175) <- ish_hw_start
-          # (ipc.c:858) <- ish_init (pci-ish.c:127) <- ish_probe (pci-ish.c:180).
-          - driver: intel-ish
+          # driver=sbitmap, two legs. No bar/offset/devhint/rip_re
+          # keys: the sbitmap guest finisher needs no kernel cmdline
+          # parameters, and run-qemu.sh only forwards a kproof_*=
+          # token for a non-empty env var, so none are emitted.
+          #   baseline: apply_patch=false -> expect-kunit-fail
+          #   patched:  apply_patch=true  -> expect-kunit-pass
+          - driver: sbitmap
             apply_patch: false
-            patch_file: intel-ish-bar-fix.patch
-            bar: "0"
-            offset: "0x38"
-            devhint: ne2k
-            rip_re: "ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe"
-          - driver: intel-ish
+            patch_files: "sbitmap-kunit-test.patch"
+          - driver: sbitmap
             apply_patch: true
-            patch_file: intel-ish-bar-fix.patch
-            bar: "0"
-            offset: "0x38"
-            devhint: ne2k
-            rip_re: "ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe"
+            patch_files: "sbitmap-batch-fix.patch sbitmap-kunit-test.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -113,8 +108,6 @@ jobs:
 
       - name: Checkpatch (patched kernel only)
         if: ${{ matrix.apply_patch }}
-        env:
-          PATCH_FILE: ${{ matrix.patch_file }}
         run: |
           : > "$RUNNER_TEMP/checkpatch.log"
           fail=0
@@ -125,16 +118,17 @@ jobs:
           # ERRORs. Step-local only: later steps start fresh in the
           # workspace, so the absolute patch path keeps paths resolvable.
           cd "$LINUX_DIR"
-          # Scoped to exactly this matrix driver's patch (logic otherwise
-          # unchanged: cd kernel, per-patch logs): patches/ holds several
-          # drivers' patches, and a patched job must only apply/check its
-          # own. Zero-patch guard (audit2 m5): the single candidate is
-          # collected under nullglob so a missing patch yields an empty
-          # array and the loud guard below, not a literal-glob perl death.
-          # This step only runs in the patched leg, so a missing matrix
-          # patch is a harness bug: fail loud.
+          # All top-level patches/*.patch (not patches/archive/): every
+          # patch in this repo is validated 0-error, and this loop takes
+          # seconds, so checking the whole top-level set on the patched
+          # leg keeps a stray broken patch from sitting unnoticed.
+          # Zero-patch guard: the candidates are collected under
+          # nullglob so a missing/empty patches glob yields an empty
+          # array and the loud guard below, not a literal-glob perl
+          # death. This step only runs in the patched leg, so an empty
+          # set is a harness bug: fail loud.
           shopt -s nullglob
-          candidates=("$GITHUB_WORKSPACE/patches/$PATCH_FILE")
+          candidates=("$GITHUB_WORKSPACE"/patches/*.patch)
           shopt -u nullglob
           patches=()
           for c in "${candidates[@]}"; do
@@ -143,7 +137,7 @@ jobs:
             fi
           done
           if [ "${#patches[@]}" -eq 0 ]; then
-            echo "::error::matrix patch $PATCH_FILE (${GITHUB_WORKSPACE}/patches/$PATCH_FILE) not found (patched leg with no patch is a harness bug)"
+            echo "::error::no patches found under ${GITHUB_WORKSPACE}/patches/*.patch (patched leg with no patch is a harness bug)"
             exit 1
           fi
           for p in "${patches[@]}"; do
@@ -172,12 +166,17 @@ jobs:
           cat "$RUNNER_TEMP/checkpatch.log"
           exit "$fail"
 
-      - name: Build kernel${{ matrix.apply_patch && ' with patch' || '' }}
+      - name: Build kernel
         timeout-minutes: 120
         env:
           KPROOF_DRIVER: ${{ matrix.driver }}
-          PATCH_FILE: ${{ matrix.patch_file }}
-          APPLY_PATCH: ${{ matrix.apply_patch }}
+          # Both legs apply patches (baseline: test patch alone), so
+          # APPLY_PATCH is constant "true" here; matrix.apply_patch
+          # above is only the patched-vs-baseline discriminator for
+          # naming/checkpatch/checker mode. PATCH_FILES is the ordered
+          # list build-kernel.sh applies.
+          APPLY_PATCH: "true"
+          PATCH_FILES: ${{ matrix.patch_files }}
         run: bash ci/scripts/build-kernel.sh
 
       - name: Build initramfs
@@ -190,9 +189,9 @@ jobs:
         env:
           QEMU_TIMEOUT: "900"
           KPROOF_DRIVER: ${{ matrix.driver }}
-          KPROOF_BAR: ${{ matrix.bar }}
-          KPROOF_OFF: ${{ matrix.offset }}
-          KPROOF_DEVHINT: ${{ matrix.devhint }}
+          # Deliberately no KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT: the
+          # sbitmap finisher needs no kproof_* cmdline parameters, and
+          # run-qemu.sh emits a token only for a non-empty env var.
         run: |
           # The Evaluate step below supersedes the QEMU rc by design
           # (audit m4): it gates on serial-log content, so a timeout
@@ -207,16 +206,15 @@ jobs:
         if: always()
         env:
           APPLY_PATCH: ${{ matrix.apply_patch }}
-          RIP_RE: ${{ matrix.rip_re }}
         run: |
           if [ ! -s "$SERIAL_LOG" ]; then
             echo "::error::no serial log at $SERIAL_LOG"
             exit 1
           fi
           if [ "$APPLY_PATCH" = "true" ]; then
-            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean "$RIP_RE"
+            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass
           else
-            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash "$RIP_RE"
+            bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-fail
           fi
 
       # m1: if-no-files-found:error is collective (upload-artifact

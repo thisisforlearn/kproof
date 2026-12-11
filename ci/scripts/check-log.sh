@@ -1,18 +1,56 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Evaluate the QEMU serial log for the generic PCI BAR-bind reproducer
-# (matrix drivers: m_can_pci, intel-ish, dw_mmc_pci; ci/README.md).
+# Evaluate the QEMU serial log: either the sbitmap KUnit harness
+# (current workflow matrix; ci/README.md) or, for history, the generic
+# PCI BAR-bind reproducer (matrix drivers: m_can_pci, intel-ish,
+# dw_mmc_pci; findings3/fix-bar-harness.md). The BAR modes are kept
+# intact and unreferenced by the current sbitmap-only workflow.
 #
-# Usage: check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
-#   <rip_regex> is a grep -E alternation of the expected faulting /
-#   probe-path symbol names for the matrix driver (passed explicitly by
-#   the workflow matrix; env RIP_RE is accepted as a fallback if the
-#   third argument is omitted). Verified per-driver values (symbol
-#   names read from the kernel source; see findings3/fix-bar-harness.md):
+# Usage:
+#   check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail>
+#   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
+#   <rip_regex> (BAR modes only) is a grep -E alternation of the
+#   expected faulting / probe-path symbol names for the matrix driver
+#   (passed explicitly by the workflow matrix; env RIP_RE is accepted
+#   as a fallback if the third argument is omitted). Verified
+#   per-driver values (symbol names read from the kernel source; see
+#   findings3/fix-bar-harness.md):
 #     m_can_pci:  iomap_read_reg|m_can_read|m_can_check_core_release|m_can_pci_probe
 #     intel-ish:  ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe
 #     dw_mmc_pci: dw_mci_probe|dw_mci_pci_probe|mci_readl
+#
+#   KUnit modes (sbitmap; no <rip_regex> needed): the suite name is
+#   "sbitmap" (`.name = "sbitmap"` in patches/sbitmap-kunit-test.patch,
+#   lib/tests/sbitmap_kunit.c) and its cases are
+#   sbitmap_get_batch_depth1_last_bit,
+#   sbitmap_get_batch_last_bit_full_word,
+#   sbitmap_get_batch_last_bit_each_word, sbitmap_get_batch_full_word,
+#   sbitmap_get_batch_invalid_nr_tags,
+#   sbitmap_get_shallow_uneven_words and (on 64-bit only)
+#   sbitmap_get_shallow_uneven_words_large. Output format verified in
+#   lib/kunit/test.c: kunit_print_suite_start() emits an indented
+#   "KTAP version 1" + "# Subtest: sbitmap" + "1..<ncases>", case lines
+#   are indented "ok|not ok <n> - <case_name>", and the suite line is
+#   unindented "ok|not ok <n> - sbitmap" (kunit_print_ok_not_ok() with
+#   test == NULL). Both KUnit modes require a KTAP header (a
+#   "KTAP version" line or a "# Subtest: sbitmap" line) and the guest
+#   finisher's completion marker (see below).
+#   expect-kunit-pass (patched: fix + test patches): PASS only if at
+#       least one sbitmap `ok` line (suite or case) is present, NO
+#       sbitmap `not ok` line (suite or case) appears anywhere, and
+#       the guest reached /init and finished.
+#   expect-kunit-fail (baseline: test patch only): PASS only if at
+#       least one sbitmap `not ok` line (suite or case) is present --
+#       proving the tests bite on unfixed code -- and the guest still
+#       reached /init and finished (test failures must not panic the
+#       guest; a missing finisher means the boot, not the test,
+#       failed). An all-ok suite here FAILS (tests did not bite).
+#   Guest completion marker: repro-sbitmap-kunit.sh prints
+#       "KPROOF-REPRO: guest reached init" and then
+#       "KPROOF-REPRO: done" before poweroff; either line counts (the
+#       finisher prints both back-to-back, so requiring both would
+#       add nothing, and a panic before /init prints neither).
 #
 #   expect-crash (baseline): PASS only if a
 #       "BUG: unable to handle page fault for address:" header is
@@ -34,8 +72,8 @@
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -45,10 +83,22 @@ fail() {
     exit 1
 }
 
-[ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
 [ -f "$LOG" ] || fail "serial log $LOG does not exist"
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
+case "$MODE" in
+    expect-kunit-pass|expect-kunit-fail) ;;
+    expect-crash|expect-clean)
+        # BAR modes only: the RIP regex is meaningless for KUnit logs,
+        # so it is required here, not unconditionally above.
+        [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
+        ;;
+    *)
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-crash or expect-clean)"
+        ;;
+esac
+
+# --- BAR-bind signatures (expect-crash / expect-clean only) ----------------
 # Baseline signature pieces. The #PF header comes from the x86 fault
 # handler; the RIP line is %pS ("symbol+offset/size"). The caller's
 # alternation covers inlining choices at different optimisation levels
@@ -60,22 +110,60 @@ RIP_FULL_RE="RIP: 0010:(${RIP_RE})(\+0x[0-9a-f]+)?"
 # Co-location window: a BUG header whose following 30 lines contain the
 # matching RIP. (The CR2 register line sits inside the same oops dump;
 # its value is checked separately below, exactly as the ioat checker
-# did.)
+# did.) Skipped entirely in KUnit modes (RIP_RE is empty there).
 bug_seen=false
 crash_ok=false
-while IFS= read -r bugline; do
-    bug_seen=true
-    lineno=${bugline%%:*}
-    case "$lineno" in
-        ''|*[!0-9]*) continue ;;
-    esac
-    start=$((lineno + 1))
-    end=$((lineno + 30))
-    if sed -n "${start},${end}p" "$LOG" | grep -qE "$RIP_FULL_RE"; then
-        crash_ok=true
-        break
+if [ "$MODE" = "expect-crash" ] || [ "$MODE" = "expect-clean" ]; then
+    while IFS= read -r bugline; do
+        bug_seen=true
+        lineno=${bugline%%:*}
+        case "$lineno" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        start=$((lineno + 1))
+        end=$((lineno + 30))
+        if sed -n "${start},${end}p" "$LOG" | grep -qE "$RIP_FULL_RE"; then
+            crash_ok=true
+            break
+        fi
+    done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
+fi
+
+# --- sbitmap KUnit signatures (expect-kunit-pass / expect-kunit-fail) -------
+# KTAP lines for the "sbitmap" suite (lib/kunit/test.c, see header):
+#   suite header:  "    KTAP version 1" / "    # Subtest: sbitmap"
+#   case lines:    "    ok|not ok <n> - sbitmap_<case>"
+#   suite line:    "ok|not ok <n> - sbitmap"
+# The patterns allow any prefix before the result token (kernel
+# timestamps "[    1.234570] ", bare KTAP lines, or extra indentation)
+# and require the description to be exactly the suite name or a case
+# name under it (sbitmap_<word>), so unrelated suites' ok/not-ok
+# lines never match. Because grep -E has no look-behind, a "not ok"
+# line also matches the loose `ok` pattern (the "ok" inside "not ok")
+# -- so ok lines are always counted with the not-ok pattern filtered
+# out (see kunit_common_checks).
+KUNIT_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+-[[:space:]]+sbitmap(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+KUNIT_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+-[[:space:]]+sbitmap(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+KUNIT_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+-[[:space:]]+sbitmap[[:space:]]*$'
+
+# Shared KUnit preconditions: a KTAP header proving the sbitmap suite
+# started, and the guest finisher's completion marker proving the
+# guest still reached /init and finished (on the baseline-with-test-
+# only leg the EXPECT failures must not stop the boot). Sets
+# kunit_ok_count / kunit_not_ok_count for the mode-specific checks.
+kunit_common_checks() {
+    if ! grep -qE 'KTAP version' "$LOG" && ! grep -qE '# Subtest: sbitmap' "$LOG"; then
+        fail "no KTAP header in $LOG (neither a 'KTAP version' line nor a '# Subtest: sbitmap' line; sbitmap KUnit suite never ran?)"
     fi
-done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
+    if ! grep -q 'KPROOF-REPRO: done' "$LOG" && ! grep -q 'KPROOF-REPRO: guest reached init' "$LOG"; then
+        fail "guest finisher never completed (no 'KPROOF-REPRO: done' / 'KPROOF-REPRO: guest reached init' marker; guest did not reach /init or hung before it)"
+    fi
+    # Count ok lines with not-ok lines filtered out (see above); a
+    # bare `grep -c` pipeline can also exit non-zero on no match, so
+    # force success and let wc do the counting.
+    kunit_ok_count=$( { grep -E "$KUNIT_OK_RE" "$LOG" || true; } | grep -vE "$KUNIT_NOT_OK_RE" | grep -c . || true )
+    kunit_not_ok_count=$(grep -cE "$KUNIT_NOT_OK_RE" "$LOG" || true)
+}
 
 # CR2 must equal BAR port + PIO_OFFSET (0x10000) + fault offset.
 # repro-bar-bind.sh prints the expected value before triggering the
@@ -121,7 +209,34 @@ expect-clean)
     grep -q 'KPROOF-REPRO: done' "$LOG" || fail "guest reproducer never completed (no 'KPROOF-REPRO: done' marker)"
     echo "PASS: no BUG/panic/oops, probe rejected the I/O-BAR device (bind rc=$rc), reproducer completed"
     ;;
+expect-kunit-pass)
+    kunit_common_checks
+    # Any sbitmap `not ok` (case or suite line) means a test still
+    # fails on the patched kernel -- fail even if other cases passed.
+    if [ "$kunit_not_ok_count" -gt 0 ]; then
+        echo "sbitmap not-ok lines in $LOG:" >&2
+        grep -E "$KUNIT_NOT_OK_RE" "$LOG" >&2 || true
+        fail "patched kernel: $kunit_not_ok_count sbitmap 'not ok' line(s) present (see above); expected all sbitmap cases ok"
+    fi
+    [ "$kunit_ok_count" -gt 0 ] || fail "no sbitmap 'ok' line (suite or case) in $LOG; sbitmap KUnit suite produced no pass result"
+    echo "PASS: sbitmap KUnit suite passed ($kunit_ok_count ok line(s), 0 not-ok, KTAP header present, guest finisher completed)"
+    ;;
+expect-kunit-fail)
+    kunit_common_checks
+    # The tests must bite on the baseline (test patch only): at least
+    # one sbitmap `not ok` line. An all-ok suite -- in particular an
+    # exact `ok <n> - sbitmap` suite line with no failing case -- means
+    # the test patch did not exercise the bug (or the fix leaked in);
+    # either way this leg proves nothing and must fail.
+    if [ "$kunit_not_ok_count" -eq 0 ]; then
+        if grep -qE "$KUNIT_SUITE_OK_RE" "$LOG"; then
+            fail "baseline kernel: sbitmap suite shows all-ok ('ok ... - sbitmap' suite line, no 'not ok' line); tests did not bite on unfixed code"
+        fi
+        fail "baseline kernel: no sbitmap 'not ok' line in $LOG ($kunit_ok_count sbitmap ok line(s)); tests did not bite on unfixed code"
+    fi
+    echo "PASS: sbitmap KUnit tests bite on baseline ($kunit_not_ok_count not-ok line(s), $kunit_ok_count ok line(s), KTAP header present, guest finisher completed)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-crash or expect-clean)"
     ;;
 esac
