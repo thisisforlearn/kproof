@@ -48,7 +48,23 @@ name: kproof kernel verify
 # (lock_nolock is built into GFS2; there is no separate symbol).
 # See findings3/fix-gfs2-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2} x {baseline, patched} = 6 jobs
+# jffs2 (driver=jffs2; patches/jffs2-clearing-fix.patch, the
+# INO_STATE_CLEARING-as-CHECKING/GC wait-and-retry fix in
+# jffs2_do_read_inode plus gc.c mirrors):
+#   baseline (NO patch): the vendored syzbot C reproducer
+#            (ci/repro/jffs2-repro.c, compiled -static below) races
+#            open_by_handle_at readers against the failed-iget
+#            CLEARING window; the BUG at fs/jffs2/readinode.c:1365
+#            panics the guest (checker mode expect-jffs2-crash:
+#            BUG header + co-located RIP jffs2_do_read_inode).
+#   patched  (fix patch): same race, no BUG (checker mode
+#            expect-jffs2-clean: no BUG/panic, >= 2 rc=137
+#            iterations, JFFS2-REPRO: done).
+# Guest driver: ci/scripts/repro-jffs2.sh (8 iterations x 20 s group
+# kill, 480 s watchdog; QEMU_SMP=4 on these legs only).
+# See findings3/fix-jffs2-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2} x {baseline, patched} = 8 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
@@ -150,6 +166,23 @@ jobs:
             apply_patch: true
             build_apply_patch: "true"
             patch_files: "gfs2-lfdepth-fix.patch"
+          # driver=jffs2, two legs (no test patch exists; the
+          # vendored syzbot reproducer + BUG/repeat-kill oracles
+          # are the proof).
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-jffs2-crash
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=jffs2 fix alone
+          #             -> expect-jffs2-clean
+          - driver: jffs2
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+          - driver: jffs2
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "jffs2-clearing-fix.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -159,7 +192,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential cpio file flex kmod libelf-dev libssl-dev \
-            perl qemu-system-x86 busybox-static xz-utils
+            linux-libc-dev perl qemu-system-x86 busybox-static xz-utils
 
       - name: Prepare paths
         run: |
@@ -254,7 +287,9 @@ jobs:
           # zero-patch guard trip), the selinux patched leg is
           # "true" with the fix patch; the gfs2 legs follow the
           # selinux shape (baseline "false"/empty, patched "true"
-          # with gfs2-lfdepth-fix.patch alone). matrix.apply_patch above is
+          # with gfs2-lfdepth-fix.patch alone); the jffs2 legs follow
+          # the same shape (patched "true" with
+          # jffs2-clearing-fix.patch alone). matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
           # ordered list build-kernel.sh applies.
@@ -295,6 +330,25 @@ jobs:
           gcc -static -O2 -Wall -Wextra \
             -o "$RUNNER_TEMP/gfs2_patch_leaf" ci/guest/gfs2_patch_leaf.c
           ls -l "$RUNNER_TEMP/gfs2_patch_leaf"
+
+      # Vendored syzbot C reproducer (jffs2 legs only):
+      # ci/repro/jffs2-repro.c (ReproC x=16cb5e6d580000) self-builds
+      # its jffs2 image, binds loop -> block2mtd via the sysfs
+      # parameter, mounts and races readers for 20 s. Compiled
+      # -static -pthread because the initramfs guest has no libc;
+      # packed as /jffs2-repro via REPRO_BINARY in the initramfs
+      # step below. Needs the kernel UAPI headers (linux/jffs2.h,
+      # linux/bpf.h, linux/hw_breakpoint.h): linux-libc-dev (added
+      # to the dependency install above). The binary is NOT run on
+      # the host (it would mount filesystems); the file/grep check
+      # below only proves it is statically linked.
+      - name: Compile JFFS2 reproducer
+        if: ${{ matrix.driver == 'jffs2' }}
+        run: |
+          gcc -static -O2 -pthread \
+            -o "$RUNNER_TEMP/jffs2-repro" ci/repro/jffs2-repro.c
+          ls -l "$RUNNER_TEMP/jffs2-repro"
+          file "$RUNNER_TEMP/jffs2-repro" | grep -qi 'statically linked'
 
       # GFS2 filesystem image (gfs2 legs only): a pristine 64MiB
       # lock_nolock image, gzipped for packing as /gfs2-image.gz.
@@ -345,6 +399,16 @@ jobs:
             GFS2_HELPER_BINARY="$RUNNER_TEMP/gfs2_patch_leaf" \
             EXTRA_REQUIRED_APPLETS="gunzip mount umount losetup mknod mkdir wc sync stat ls timeout touch tail dmesg" \
               bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "jffs2" ]; then
+            # Guest driver + static syzbot reproducer as
+            # /jffs2-repro (compiled above; REPRO_BINARY_DEST names
+            # the guest path); applets asserted are exactly what
+            # repro-jffs2.sh invokes.
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-jffs2.sh" \
+            REPRO_BINARY="$RUNNER_TEMP/jffs2-repro" \
+            REPRO_BINARY_DEST="jffs2-repro" \
+            EXTRA_REQUIRED_APPLETS="setsid kill umount losetup mkdir rm sync cat grep awk timeout" \
+              bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
           fi
@@ -359,6 +423,10 @@ jobs:
           # would disable the load node. Empty on sbitmap legs, and
           # run-qemu.sh emits no token for an empty env var.
           KPROOF_APPEND_EXTRA: ${{ matrix.driver == 'selinux' && 'enforcing=0 kmemleak=on' || '' }}
+          # JFFS2 legs only: 4 vCPUs -- the INO_STATE_CLEARING race
+          # is cross-CPU and the reproducer pins its threads to
+          # online CPUs. Other legs keep run-qemu.sh's default of 2.
+          QEMU_SMP: ${{ matrix.driver == 'jffs2' && '4' || '2' }}
           # Deliberately no KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT: the
           # sbitmap finisher needs no kproof_* cmdline parameters, and
           # run-qemu.sh emits a token only for a non-empty env var.
@@ -393,6 +461,12 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-gfs2-clean
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-gfs2-crash
+            fi
+          elif [ "$JOB_DRIVER" = "jffs2" ]; then
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-jffs2-clean
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-jffs2-crash
             fi
           elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass

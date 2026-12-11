@@ -32,7 +32,9 @@
 #                     unchanged for the sbitmap leg)
 #   REPRO_BINARY    - optional static guest helper binary to pack as
 #                     /$REPRO_BINARY_DEST (selinux leg: the compiled
-#                     ci/guest/selinux_trigger.c as /selinux_trigger).
+#                     ci/guest/selinux_trigger.c as /selinux_trigger;
+#                     jffs2 leg: the compiled ci/repro/jffs2-repro.c
+#                     as /jffs2-repro via REPRO_BINARY_DEST=jffs2-repro).
 #                     Must be statically linked (the guest has no
 #                     libc -- built like the busybox check below).
 #   REPRO_BINARY_DEST - guest name for REPRO_BINARY

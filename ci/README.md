@@ -30,6 +30,8 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `selinux patched` | `true` | `selinux-policydb-leak-fix.patch` (fix alone) | `expect-noleak` | 100× `WRITE_RC=-22` preserved, kmemleak hits == 0 **and** slab delta == 0; guest finishes |
 | `gfs2 baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-gfs2-crash` | Guest patches `lf_depth` to 9 on its own image (`LF_AFTER=0009`), mounts ro, UBSAN `shift-out-of-bounds` at `dir.c:1569`; `ls` spins in-kernel until the guest watchdog powers off (no done marker) |
 | `gfs2 patched` | `true` | `gfs2-lfdepth-fix.patch` (fix alone) | `expect-gfs2-clean` | Same patch lands (`LF_AFTER=0009`, `MOUNT_RO_RC=0`), `ls` fails fast with EIO (`LS_RC` nonzero), guest done marker, no UBSAN shift for `dir.c` |
+| `jffs2 baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-jffs2-crash` | Vendored syzbot reproducer races `open_by_handle_at` against the failed-iget CLEARING window; `kernel BUG at fs/jffs2/readinode.c:1365` with RIP `jffs2_do_read_inode` panics the guest mid-iteration (no done marker) |
+| `jffs2 patched` | `true` | `jffs2-clearing-fix.patch` (fix alone) | `expect-jffs2-clean` | Same race ×8 iterations, each group-killed after 20 s (`iteration N finished rc=137`), guest done marker, no jffs2 BUG, no panic |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -100,15 +102,17 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2} × {baseline, patched}` = 6 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → initramfs → QEMU (`enforcing=0 kmemleak=on` on selinux legs) → evaluate → upload logs |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2 baseline legs) |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2} × {baseline, patched}` = 8 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs) → evaluate → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2 baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
 | `ci/scripts/repro-gfs2.sh` | GFS2 guest driver `/init` runs on gfs2 legs: 240 s watchdog, gunzips `/gfs2-image.gz`, creates a 120-file exhash dir, runs `/gfs2_patch_leaf` (static C helper, `ci/guest/gfs2_patch_leaf.c`) to locate the `f000` leaf, verify `lf_depth == 8` and patch one byte to 9, mounts ro and runs `timeout 20 ls -f /mnt/d`; done marker only if Phases A+B passed and ls returned (see **GFS2 lf_depth harness** below) |
-| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior) |
+| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior). On the jffs2 leg `$REPRO_BINARY` is the compiled `ci/repro/jffs2-repro.c` packed as `/jffs2-repro` (`REPRO_BINARY_DEST=jffs2-repro`) |
+| `ci/scripts/repro-jffs2.sh` | JFFS2 guest driver `/init` runs on jffs2 legs: 480 s watchdog, mounts proc/sys/devtmpfs, preflights the block2mtd sysfs parameter + applets, runs `/jffs2-repro` under `setsid` ×8 iterations, group-kills (SIGKILL) each after 20 s, tears down leftover mount/loop state between iterations, done marker only if all iterations completed (see **JFFS2 CLEARING harness** below) |
+| `ci/repro/jffs2-repro.c` | vendored syzbot C reproducer (ReproC `x=16cb5e6d580000`, extid `40179a6b1f86287d2848`): self-builds a 384 KiB jffs2 image (ino 2 with 50 frags + oversized symlink), binds loop→block2mtd (erase 65536), mounts at `/tmp/jffs2_mnt`, races 10 dentry readers vs 10 `open_by_handle_at` readers + 2 writers + GC kicker for 20 s (optional HW-breakpoint delay on `jffs2_kill_fragtree`, degrades gracefully) |
 | `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters. `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean>` — the KTAP signatures above, the SELinux leak gates below, and the GFS2 UBSAN/EIO gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact for history; see below.) |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, and the JFFS2 BUG-header/RIP-window + rc=137-iteration gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact for history; see below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -427,6 +431,101 @@ than false-pass (see `findings3/fix-gfs2-helper.md`).
 (3) `mkfs.gfs2 -j 1 -J 8` on 64 MiB (manpage: `-j` default 1,
 `-J` minimum 8 MiB). (4) `UBSAN_SHIFT=y` survives
 `olddefconfig` (depends on `cc-option -fsanitize=shift`).
+
+## JFFS2 CLEARING harness
+
+Proof for `patches/jffs2-clearing-fix.patch` (treat
+`INO_STATE_CLEARING` like `INO_STATE_CHECKING`/`GC` — wait and retry
+— in `jffs2_do_read_inode`, plus CLEARING beside READING in both
+`gc.c` switches; mechanism in `findings2/jffs2-bug.md`, patch record
+in `findings3/fix-jffs2-patch.md`, this harness in
+`findings3/fix-jffs2-harness.md`). A failed `iget` leaves the shared
+inocache stuck in `INO_STATE_READING`; `iget_failed()` unhashes
+before eviction, so `jffs2_do_clear_inode` runs unhashed and sets
+`INO_STATE_CLEARING` without any concurrent `iget_locked()` waiting
+in `__wait_on_freeing_inode`. A racing `open_by_handle_at` (or GC
+fetch) then lands in the switch `default: BUG()` at
+`fs/jffs2/readinode.c:1365`.
+
+**Reproducer (`ci/repro/jffs2-repro.c`, vendored syzbot ReproC
+`x=16cb5e6d580000`, compiled `gcc -static -O2 -pthread` in the
+workflow, packed as `/jffs2-repro`):** self-contained — builds a
+384 KiB image (6×64 KiB blocks; ino 2 with 32 `badlink_*` dirents,
+50 disjoint REG frags "to widen clear_inode window", and a latest
+symlink node with `csize=500 > 254` so reads fail with
+`-ENAMETOOLONG` leaving state READING), writes it to `/tmp/jffs2.img`,
+binds a loop device, writes `"<loop>,65536"` to
+`/sys/module/block2mtd/parameters/block2mtd`, mounts jffs2 at
+`/tmp/jffs2_mnt`, then races for 20 s: 10 dentry readers, 10
+`open_by_handle_at(ino=2)` readers, 2 writers, 1 GC kicker
+(`SIGHUP` to `jffs2_gcd_mtd0` every 100 µs), plus an optional
+hardware-breakpoint delay injector on `jffs2_kill_fragtree`
+(~500 µs/hit; the repro continues without it if unavailable). It
+does not need a pre-existing `/dev/mtd0` and creates no image in the
+host/caller cwd — everything is generated in-guest under `/tmp`.
+
+**Kernel config (asserted `=y`):** `MTD`, `JFFS2_FS` (depends on
+`MTD`, `fs/jffs2/Kconfig:2-6`), `MTD_BLOCK2MTD` (**built-in, not
+`=m`**: the sysfs parameter write is serviced after init by the
+built-in driver — `block2mtd_setup()`; a module would only add
+insmod/packing for no benefit), `MTD_BLOCK` (the `/dev/mtdblockN`
+mount fallback), `BLK_DEV_LOOP`, `FHANDLE` (`init/Kconfig:1597`,
+`open_by_handle_at`). QEMU runs with `QEMU_SMP=4` on jffs2 legs only
+(the race is cross-CPU; YES-MED on SMP≥2, best with KVM — CI uses
+TCG, hence the repetition below).
+
+**Guest protocol (`ci/scripts/repro-jffs2.sh`, watchdog 480 s,
+identical on both legs; markers `JFFS2-REPRO:`):** mount
+proc/sysfs/devtmpfs, `panic_on_oops=1`, preflight (applets,
+`/jffs2-repro`, block2mtd sysfs parameter, jffs2 in
+`/proc/filesystems`, `/tmp` writable). Then 8 iterations: tear down
+any leftover mount/loop state, start `/jffs2-repro` under `setsid`,
+group-kill (SIGKILL) its session after 20 s — measured from launch,
+i.e. before the reproducer's own 20 s timer (started after setup)
+lets it exit 0 — log `iteration N finished rc=<repro rc>` (137
+expected), tear down leftovers again (umount with a 5 s timeout,
+`losetup -d`, remove image/mountpoint). Budget 8×(20+5) ≈ 200 s <
+480 s watchdog; host `QEMU_TIMEOUT=900` covers TCG inflation. Done
+marker (`JFFS2-REPRO: done`) only if every iteration completed
+(rc 137, or 0 if the reproducer finished first, and no cleanup
+failure).
+
+**Checker rules (`check-log.sh`):**
+
+- **`expect-jffs2-crash` (baseline) PASS:** a
+  `kernel BUG at fs/jffs2/readinode.c:<n>` header with a
+  co-located (30-line window, BAR construction)
+  `RIP: 0010:jffs2_do_read_inode` line (`jffs2_iget` accepted as the
+  inlined form). Done marker not required — the BUG panics the guest
+  mid-iteration, which is the correct baseline termination.
+- **`expect-jffs2-clean` (patched) PASS:** no jffs2 BUG header, no
+  `Kernel panic`, ≥2 `iteration N finished rc=137` lines, and
+  `JFFS2-REPRO: done`.
+
+**Determinism (honest):** this is a pure race — MED per single run
+without the HW-breakpoint injector under TCG, HIGH-ish with KVM +
+≥4 vCPUs + the injector. The 50-frag `kill_fragtree` window × 10
+spinning handle readers make hits frequent, and 8 iterations per leg
+amplify exposure within budget. Treat a baseline leg with no BUG in
+the window as *inconclusive* (re-run), not as a pass; the patched
+leg's pass signal is no-BUG plus the full rc=137 repetition.
+
+Manual local run (jffs2 legs, Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=jffs2
+# baseline leg (no patch; MUST trigger the readinode BUG):
+APPLY_PATCH=false PATCH_FILES="" bash ci/scripts/build-kernel.sh
+gcc -static -O2 -pthread -o /tmp/jffs2-repro ci/repro/jffs2-repro.c
+REPRO_SCRIPT=$PWD/ci/scripts/repro-jffs2.sh \
+REPRO_BINARY=/tmp/jffs2-repro REPRO_BINARY_DEST=jffs2-repro \
+EXTRA_REQUIRED_APPLETS="setsid kill umount losetup mkdir rm sync cat grep awk timeout" \
+  bash ci/scripts/make-initramfs.sh
+QEMU_SMP=4 bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-jffs2-crash
+# patched leg: APPLY_PATCH=true PATCH_FILES="jffs2-clearing-fix.patch",
+# ... rebuild, then check with expect-jffs2-clean.
+```
 
 ## History: generic PCI BAR-bind harness
 

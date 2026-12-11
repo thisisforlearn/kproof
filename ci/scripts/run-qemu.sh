@@ -60,6 +60,10 @@
 #                     leg under TCG -- audit M5)
 #   QEMU            - qemu binary (default: qemu-system-x86_64)
 #   QEMU_MEM        - guest RAM (default: 512M)
+#   QEMU_SMP        - vCPU count for -smp (default: 2; the jffs2 legs
+#                     set 4 in the workflow -- the CLEARING race is
+#                     cross-CPU and the reproducer pins threads to
+#                     online CPUs)
 #   QEMU_PCI_DEVICE - extra explicit PCI device with an I/O-port BAR0
 #                     (default: ne2k_pci; the dw_mmc_pci leg relies on
 #                     the machine-integrated piix3-ide, NOT on this)
@@ -79,6 +83,12 @@ SERIAL_LOG="${SERIAL_LOG:-serial.log}"
 QEMU_TIMEOUT="${QEMU_TIMEOUT:-600}"
 QEMU="${QEMU:-qemu-system-x86_64}"
 QEMU_MEM="${QEMU_MEM:-512M}"
+QEMU_SMP="${QEMU_SMP:-2}"
+case "$QEMU_SMP" in
+    ''|*[!0-9]*)
+        echo "::error::QEMU_SMP='$QEMU_SMP' is not a non-negative integer" >&2
+        exit 1 ;;
+esac
 QEMU_PCI_DEVICE="${QEMU_PCI_DEVICE:-ne2k_pci}"
 QEMU_DEBUG_LOG="${QEMU_DEBUG_LOG:-qemu-debug.log}"
 QEMU_EXTRA_D="${QEMU_EXTRA_D:-}"
@@ -184,7 +194,7 @@ qemu_args=(
     # integrates the PIIX3 IDE function (8086:7010) by default.
     -machine pc
     -m "$QEMU_MEM"
-    -smp 2
+    -smp "$QEMU_SMP"
     -cpu max
     -kernel "$KERNEL_IMAGE"
     -initrd "$INITRAMFS_IMAGE"

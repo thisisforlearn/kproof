@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
-# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2; see ci/README.md). The
+# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2; see ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
-# slabinfo, two-leg) and gfs2 (UBSAN lf_depth, two-leg); the BAR-bind
+# slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg) and jffs2
+# (INO_STATE_CLEARING BUG race, two-leg); the BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -52,12 +53,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2)" >&2
         exit 1
         ;;
 esac
@@ -172,6 +173,26 @@ CONFIG="$BUILD_DIR/.config"
 #     baseline signature is the `shift-out-of-bounds` report at
 #     fs/gfs2/dir.c:1569. UBSAN_TRAP is disabled so the report is the
 #     verbose runtime-error form the checker greps.
+#   jffs2: JFFS2_FS (fs/jffs2/Kconfig:2-6, tristate, depends on MTD,
+#     selects CRC32) forced =y. MTD (drivers/mtd/Kconfig:1-3,
+#     tristate) forced =y so the core is built-in. MTD_BLOCK2MTD
+#     (drivers/mtd/devices/Kconfig:166-168, tristate, depends on
+#     BLOCK) forced =y -- NOT =m: the vendored syzbot reproducer
+#     creates/configures its file-backed MTD itself by writing
+#     "<loop>,65536" to /sys/module/block2mtd/parameters/block2mtd,
+#     and for a built-in block2mtd that write-after-init path is
+#     exactly what block2mtd_setup() handles (drivers/mtd/devices/
+#     block2mtd.c, module_param_call mode 0200; #ifndef MODULE arm
+#     calls block2mtd_setup2() once block2mtd_init_called). A module
+#     would need insmod + .ko packing for zero benefit here, so this
+#     case keeps the harness-wide "no modules" invariant.
+#     BLK_DEV_LOOP forced =y (the reproducer binds its image to a
+#     loop device; same symbol as the gfs2 case). MTD_BLOCK forced
+#     =y (drivers/mtd/Kconfig:38-41): provides /dev/mtdblockN, the
+#     reproducer's mount() fallback when mounting by bare "mtdN"
+#     name fails. FHANDLE forced =y (init/Kconfig:1597-1600, default
+#     y, selects EXPORTFS): required for open_by_handle_at, the
+#     handle-reader half of the race. All asserted exact =y below.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -261,6 +282,20 @@ case "$KPROOF_DRIVER" in
             -d UBSAN_TRAP \
             -d GFS2_FS_LOCKING_DLM
         ASSERT_SYMBOLS="CONFIG_GFS2_FS CONFIG_BLK_DEV_LOOP CONFIG_UBSAN CONFIG_UBSAN_SHIFT"
+        ;;
+    jffs2)
+        # Built-in only (=y, never =m): the guest loads no modules,
+        # and the reproducer configures block2mtd live through its
+        # sysfs parameter (see the chain comment above). MTD core
+        # =y means block2mtd has no module dependencies to pack.
+        scripts/config --file "$CONFIG" \
+            -e MTD \
+            -e JFFS2_FS \
+            -e MTD_BLOCK2MTD \
+            -e MTD_BLOCK \
+            -e BLK_DEV_LOOP \
+            -e FHANDLE
+        ASSERT_SYMBOLS="CONFIG_MTD CONFIG_JFFS2_FS CONFIG_MTD_BLOCK2MTD CONFIG_MTD_BLOCK CONFIG_BLK_DEV_LOOP CONFIG_FHANDLE"
         ;;
 esac
 

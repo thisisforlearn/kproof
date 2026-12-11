@@ -12,6 +12,7 @@
 #   check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail>
 #   check-log.sh <serial.log> <expect-leak|expect-noleak>
 #   check-log.sh <serial.log> <expect-gfs2-crash|expect-gfs2-clean>
+#   check-log.sh <serial.log> <expect-jffs2-crash|expect-jffs2-clean>
 #   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
 #   <rip_regex> (BAR modes only) is a grep -E alternation of the
 #   expected faulting / probe-path symbol names for the matrix driver
@@ -143,13 +144,31 @@
 #       expected `fatal: filesystem consistency error ... get_leaf`
 #       withdraw line is allowed (it is the fix working).
 #
+#   JFFS2 modes (no <rip_regex> needed; guest driver repro-jffs2.sh,
+#   vendored syzbot reproducer ci/repro/jffs2-repro.c, findings2/
+#   jffs2-bug.md, findings3/fix-jffs2-harness.md). The baseline
+#   signature is the BUG() in jffs2_do_read_inode: a
+#   `kernel BUG at fs/jffs2/readinode.c:<n>` header with a co-located
+#   (30-line window, same construction as the BAR modes)
+#   `RIP: 0010:jffs2_do_read_inode...` line; jffs2_iget is accepted
+#   as the inlined form (the BUG site reached through the caller,
+#   mirroring how the BAR modes accept inlined helpers).
+#   expect-jffs2-crash (baseline): PASS iff that co-located pair is
+#       present. The guest `done` marker is NOT required (the BUG
+#       panics the guest mid-iteration).
+#   expect-jffs2-clean (patched): PASS iff NO jffs2 BUG header, NO
+#       `Kernel panic`, at least 2 `iteration <N> finished rc=137`
+#       lines (iterations group-killed after their race window),
+#       and the guest `JFFS2-REPRO: done` marker (printed only when
+#       every iteration completed).
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -163,14 +182,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -203,6 +222,32 @@ if [ "$MODE" = "expect-crash" ] || [ "$MODE" = "expect-clean" ]; then
             break
         fi
     done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
+fi
+
+# --- JFFS2 CLEARING BUG signatures (expect-jffs2-crash / clean only) -------
+# Same co-location construction as the BAR window above: a
+# `kernel BUG at fs/jffs2/readinode.c:<n>` header whose following 30
+# lines contain a `RIP: 0010:<symbol>` line for jffs2_do_read_inode
+# (the BUG() site, readinode.c:1365 in the pinned tree) or its
+# inlined-caller form jffs2_iget. Skipped in all other modes.
+JFFS2_BUG_HDR_RE='kernel BUG at fs/jffs2/readinode\.c:[0-9]+'
+JFFS2_RIP_RE='RIP: 0010:(jffs2_do_read_inode|jffs2_iget)(\+0x[0-9a-f]+)?'
+jffs2_bug_seen=false
+jffs2_crash_ok=false
+if [ "$MODE" = "expect-jffs2-crash" ] || [ "$MODE" = "expect-jffs2-clean" ]; then
+    while IFS= read -r bugline; do
+        jffs2_bug_seen=true
+        lineno=${bugline%%:*}
+        case "$lineno" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        start=$((lineno + 1))
+        end=$((lineno + 30))
+        if sed -n "${start},${end}p" "$LOG" | grep -qE "$JFFS2_RIP_RE"; then
+            jffs2_crash_ok=true
+            break
+        fi
+    done < <(grep -nE "$JFFS2_BUG_HDR_RE" "$LOG" || true)
 fi
 
 # --- sbitmap KUnit signatures (expect-kunit-pass / expect-kunit-fail) -------
@@ -503,7 +548,39 @@ expect-gfs2-clean)
     fi
     echo "PASS: GFS2 lf_depth rejected on patched kernel (LF_AFTER=0009, MOUNT_RO_RC=0, LS_RC=$ls_rc fast EIO, GFS2-REPRO: done, no UBSAN shift for dir.c)"
     ;;
+expect-jffs2-crash)
+    # Baseline signature: the BUG() header in readinode.c with a
+    # co-located RIP for jffs2_do_read_inode (or its inlined caller
+    # jffs2_iget) within 30 lines. The guest done marker is NOT
+    # required: the BUG panics the guest mid-iteration (correct
+    # termination on the unfixed kernel).
+    if [ "$jffs2_crash_ok" = true ]; then
+        echo "PASS: JFFS2 INO_STATE_CLEARING BUG reproduced on baseline (kernel BUG at fs/jffs2/readinode.c header + co-located RIP matching jffs2_do_read_inode/jffs2_iget within 30 lines)"
+        exit 0
+    fi
+    if [ "$jffs2_bug_seen" = true ]; then
+        fail "baseline: jffs2 BUG header present but no co-located RIP matching jffs2_do_read_inode/jffs2_iget within the following 30 lines"
+    fi
+    fail "baseline: no 'kernel BUG at fs/jffs2/readinode.c:<n>' header with a co-located RIP matching jffs2_do_read_inode/jffs2_iget within 30 lines (bug did not fire in the race window, or a setup failure kept the reproducer from racing -- see log tail above)"
+    ;;
+expect-jffs2-clean)
+    # Patched kernel: no jffs2 BUG, no panic, and the race must
+    # demonstrably have run repeatedly: at least 2 iterations
+    # group-killed after their full window (rc=137) plus the guest
+    # done marker (all iterations completed). A silent skip (setup
+    # failure before any iteration) cannot pass.
+    [ "$jffs2_bug_seen" = false ] || fail "patched kernel still hits the jffs2 BUG (kernel BUG at fs/jffs2/readinode.c present; see log tail above)"
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    iter137_count=$(grep -cE 'iteration [0-9]+ finished rc=137([^0-9]|$)' "$LOG" || true)
+    [ "$iter137_count" -ge 2 ] || \
+        fail "patched leg: expected at least 2 'iteration <N> finished rc=137' lines in $LOG, found $iter137_count (race iterations did not run to their group-kill -- setup failure, or the guest died early)"
+    grep -q 'JFFS2-REPRO: done' "$LOG" || \
+        fail "patched leg: no 'JFFS2-REPRO: done' marker in $LOG (not all iterations completed)"
+    echo "PASS: no jffs2 BUG/panic on patched kernel ($iter137_count rc=137 iterations, JFFS2-REPRO: done)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-crash or expect-clean)"
     ;;
 esac
