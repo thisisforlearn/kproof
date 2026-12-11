@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
-# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2; see ci/README.md). The
+# m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma; see
+# ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
-# slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg) and jffs2
-# (INO_STATE_CLEARING BUG race, two-leg); the BAR-bind
+# slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
+# (INO_STATE_CLEARING BUG race, two-leg) and plx_dma (fault-on-unbind
+# BAR cookie, two-leg); the earlier generic BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -53,12 +55,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma)" >&2
         exit 1
         ;;
 esac
@@ -193,6 +195,17 @@ CONFIG="$BUILD_DIR/.config"
 #     name fails. FHANDLE forced =y (init/Kconfig:1597-1600, default
 #     y, selects EXPORTFS): required for open_by_handle_at, the
 #     handle-reader half of the race. All asserted exact =y below.
+#   plx_dma: PLX_DMA (drivers/dma/Kconfig:552-555, tristate "PLX
+#     ExpressLane PEX Switch DMA Engine Support") depends on PCI only
+#     and selects DMA_ENGINE (bool, drivers/dma/Kconfig:44-45), so the
+#     dmaengine core is pulled in automatically by olddefconfig --
+#     neither symbol needs a manual dependency chain, and PLX_DMA is
+#     forced/asserted =y exactly (the guest force-binds it via
+#     driver_override, so it must be registered at boot; =m would need
+#     module loading this harness never does). DMA_ENGINE is asserted
+#     =y too, proving the select survived olddefconfig. No other
+#     config is needed for the primary unbind trigger (the secondary
+#     dmatest path in findings4/plx-dma.md is not used).
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -296,6 +309,16 @@ case "$KPROOF_DRIVER" in
             -e BLK_DEV_LOOP \
             -e FHANDLE
         ASSERT_SYMBOLS="CONFIG_MTD CONFIG_JFFS2_FS CONFIG_MTD_BLOCK2MTD CONFIG_MTD_BLOCK CONFIG_BLK_DEV_LOOP CONFIG_FHANDLE"
+        ;;
+    plx_dma)
+        # Built-in only (=y, never =m): the guest force-binds plx_dma
+        # via driver_override + sysfs bind/unbind and loads no modules.
+        # PLX_DMA depends on PCI (common-asserted below) and selects
+        # DMA_ENGINE, so forcing PLX_DMA alone is sufficient; the
+        # DMA_ENGINE assert below proves the select took effect.
+        scripts/config --file "$CONFIG" \
+            -e PLX_DMA
+        ASSERT_SYMBOLS="CONFIG_PLX_DMA CONFIG_DMA_ENGINE"
         ;;
 esac
 

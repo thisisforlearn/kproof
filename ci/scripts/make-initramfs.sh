@@ -13,7 +13,16 @@
 # (REPRO_SCRIPT=repro-gfs2.sh) instead unpacks the filesystem image
 # packed from IMAGE_GZ (below), runs the static C leaf-patch helper
 # packed from GFS2_HELPER_BINARY (below) to locate/patch the leaf,
-# and triggers the readdir path with a plain ls.
+# and triggers the readdir path with a plain ls. The plx_dma guest
+# driver (REPRO_SCRIPT=repro-plx.sh, packed as /repro-plx.sh) needs
+# no binary or image: it is the fault-on-unbind variant of the
+# generic BAR-bind guest (reads its kproof_* parameters from
+# /proc/cmdline at run time, force-binds plx_dma, then triggers the
+# fault via sysfs unbind -- all in-guest, nothing to compile or pack
+# host-side). The per-leg initramfs means /init simply runs
+# $REPRO_SCRIPT's basename -- there is no /proc/cmdline dispatch in
+# the generated init -- so the plx leg works through this same
+# generic REPRO_SCRIPT mechanism with no extra packing.
 # No kernel modules are packed: the build installs no
 # modules into the staging tree and everything is built into the
 # kernel (see build-kernel.sh; the KUnit test CONFIG_SBITMAP_KUNIT_TEST
@@ -42,7 +51,9 @@
 #   EXTRA_REQUIRED_APPLETS - extra busybox applets the selected
 #                     guest driver uses, asserted against the
 #                     busybox applet list in addition to the default
-#                     set (selinux leg: "mkdir grep cat wc sync")
+#                     set (selinux leg: "mkdir grep cat wc sync";
+#                     plx_dma leg: "setsid cat ls readlink basename
+#                     dmesg tail")
 #   IMAGE_GZ          - optional gzipped filesystem image to pack
 #                     verbatim as /gfs2-image.gz (gfs2 leg: a
 #                     `mkfs.gfs2 -p lock_nolock` image, gzipped in the

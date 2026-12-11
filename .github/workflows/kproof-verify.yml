@@ -64,7 +64,25 @@ name: kproof kernel verify
 # kill, 480 s watchdog; QEMU_SMP=4 on these legs only).
 # See findings3/fix-jffs2-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2,jffs2} x {baseline, patched} = 8 jobs
+# plx_dma (driver=plx_dma; patches/plx-dma-bar-fix.patch, the
+# IORESOURCE_MEM reject of BAR0 in plx_dma_probe() before
+# pcim_iomap_regions()):
+#   baseline (NO patch): probe succeeds on the ne2k I/O BAR0 and
+#            stores the PIO cookie; the guest's root sysfs unbind then
+#            faults in __plx_dma_stop() readl(bar+0x238) via
+#            plx_dma_remove() (checker mode expect-crash with
+#            rip_re=plx_dma_remove|__plx_dma_stop|plx_dma_stop|plx_dma_probe;
+#            CR2 = port+0x10000+0x238).
+#   patched  (fix patch): probe rejects the I/O BAR0 with -ENODEV, the
+#            bind write returns nonzero, the guest skips the unbind
+#            trigger and prints done (checker mode expect-clean).
+# Guest driver: ci/scripts/repro-plx.sh (adapted from the retired
+# generic BAR-bind guest; bar=0, offset=0x238, devhint=ne2k forwarded
+# as kproof_* cmdline tokens). Kernel built with CONFIG_PLX_DMA=y
+# (selects DMA_ENGINE). The BAR checker modes are reused verbatim.
+# See findings4/fix-plx-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma} x {baseline, patched} = 10 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
@@ -79,9 +97,10 @@ name: kproof kernel verify
 # The earlier generic PCI BAR-bind matrix is retired from this
 # workflow (its last driver, intel-ish, is superseded by sbitmap; see
 # findings3/fix-sbitmap-harness.md). Its guest driver
-# (ci/scripts/repro-bar-bind.sh), its checker modes
-# (expect-crash/expect-clean in ci/scripts/check-log.sh), and its
-# patches remain in the tree for history, unreferenced here.
+# (ci/scripts/repro-bar-bind.sh) and its patches remain in the tree
+# for history, unreferenced here; its checker modes
+# (expect-crash/expect-clean in ci/scripts/check-log.sh) are reused
+# verbatim by the plx_dma legs above.
 #
 # The analyzed kernel snapshot is pinned by SHA by default; dispatch the
 # workflow with kernel_ref=master to test current mainline instead.
@@ -183,6 +202,36 @@ jobs:
             apply_patch: true
             build_apply_patch: "true"
             patch_files: "jffs2-clearing-fix.patch"
+          # driver=plx_dma, two legs (no test patch exists; the
+          # bind-reject / fault-on-unbind oracles are the proof).
+          # Unlike the other drivers these legs carry the BAR-bind
+          # matrix fields (bar/offset/devhint/rip_re -- key named
+          # `offset`, not `off`, the YAML 1.1 boolean gotcha):
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-crash (BUG+RIP+CR2 above)
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=plx fix alone
+          #             -> expect-clean (bind rc!=0 + done)
+          # offset 0x238 is PLX_REG_CTRL (plx_dma.c:29, first read in
+          # __plx_dma_stop at :203); rip_re covers the static helper
+          # / caller names (may inline into plx_dma_remove).
+          - driver: plx_dma
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+            bar: "0"
+            offset: "0x238"
+            devhint: "ne2k"
+            rip_re: "plx_dma_remove|__plx_dma_stop|plx_dma_stop|plx_dma_probe"
+          - driver: plx_dma
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "plx-dma-bar-fix.patch"
+            bar: "0"
+            offset: "0x238"
+            devhint: "ne2k"
+            rip_re: "plx_dma_remove|__plx_dma_stop|plx_dma_stop|plx_dma_probe"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -289,7 +338,9 @@ jobs:
           # selinux shape (baseline "false"/empty, patched "true"
           # with gfs2-lfdepth-fix.patch alone); the jffs2 legs follow
           # the same shape (patched "true" with
-          # jffs2-clearing-fix.patch alone). matrix.apply_patch above is
+          # jffs2-clearing-fix.patch alone); the plx_dma legs follow
+          # the same shape (patched "true" with
+          # plx-dma-bar-fix.patch alone). matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
           # ordered list build-kernel.sh applies.
@@ -409,6 +460,13 @@ jobs:
             REPRO_BINARY_DEST="jffs2-repro" \
             EXTRA_REQUIRED_APPLETS="setsid kill umount losetup mkdir rm sync cat grep awk timeout" \
               bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "plx_dma" ]; then
+            # Guest driver only (no helper binary, no image: the
+            # fault is triggered in-guest via sysfs bind/unbind);
+            # applets asserted are exactly what repro-plx.sh invokes.
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-plx.sh" \
+            EXTRA_REQUIRED_APPLETS="setsid cat ls readlink basename dmesg tail" \
+              bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
           fi
@@ -427,9 +485,17 @@ jobs:
           # is cross-CPU and the reproducer pins its threads to
           # online CPUs. Other legs keep run-qemu.sh's default of 2.
           QEMU_SMP: ${{ matrix.driver == 'jffs2' && '4' || '2' }}
-          # Deliberately no KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT: the
-          # sbitmap finisher needs no kproof_* cmdline parameters, and
-          # run-qemu.sh emits a token only for a non-empty env var.
+          # plx_dma legs only: BAR/OFF/DEVHINT from the matrix (bar,
+          # offset, devhint keys), forwarded by run-qemu.sh as
+          # kproof_bar=/kproof_off=/kproof_devhint= for repro-plx.sh.
+          # Other legs carry no such matrix keys, so these evaluate
+          # empty and run-qemu.sh emits no token -- the sbitmap
+          # finisher and the other guests need no kproof_* BAR
+          # parameters, and run-qemu.sh only emits a token for a
+          # non-empty env var.
+          KPROOF_BAR: ${{ matrix.bar }}
+          KPROOF_OFF: ${{ matrix.offset }}
+          KPROOF_DEVHINT: ${{ matrix.devhint }}
         run: |
           # The Evaluate step below supersedes the QEMU rc by design
           # (audit m4): it gates on serial-log content, so a timeout
@@ -445,6 +511,10 @@ jobs:
         env:
           APPLY_PATCH: ${{ matrix.apply_patch }}
           JOB_DRIVER: ${{ matrix.driver }}
+          # plx_dma legs only: the BAR-mode RIP alternation for
+          # check-log.sh argv 3 (empty on other legs, whose modes
+          # take no rip_regex and ignore the env var).
+          RIP_RE: ${{ matrix.rip_re }}
         run: |
           if [ ! -s "$SERIAL_LOG" ]; then
             echo "::error::no serial log at $SERIAL_LOG"
@@ -467,6 +537,16 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-jffs2-clean
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-jffs2-crash
+            fi
+          elif [ "$JOB_DRIVER" = "plx_dma" ]; then
+            # Reused BAR modes verbatim: baseline must fault on the
+            # guest's unbind trigger (BUG + RIP in the remove path +
+            # CR2 == port+0x10000+0x238); patched must reject at bind
+            # (bind rc!=0) and finish. RIP_RE passed as argv 3.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean "$RIP_RE"
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash "$RIP_RE"
             fi
           elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass

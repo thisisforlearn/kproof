@@ -5,8 +5,9 @@
 # (ci/README.md), the SELinux policydb leak harness (expect-leak /
 # expect-noleak below), or, for history, the generic PCI BAR-bind
 # reproducer (matrix drivers: m_can_pci, intel-ish, dw_mmc_pci;
-# findings3/fix-bar-harness.md). The BAR modes are kept intact and
-# unreferenced by the current workflow.
+# findings3/fix-bar-harness.md). The BAR modes are kept intact; the
+# plx_dma legs (fault-on-unbind, repro-plx.sh) reuse them verbatim
+# with their own rip_regex (see below).
 #
 # Usage:
 #   check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail>
@@ -23,6 +24,22 @@
 #     m_can_pci:  iomap_read_reg|m_can_read|m_can_check_core_release|m_can_pci_probe
 #     intel-ish:  ish_reg_read|ish_set_host_rdy|ish_hw_start|ish_init|ish_probe
 #     dw_mmc_pci: dw_mci_probe|dw_mci_pci_probe|mci_readl
+#     plx_dma:    plx_dma_remove|__plx_dma_stop|plx_dma_stop|plx_dma_probe
+#       (plx_dma reuses expect-crash/expect-clean verbatim -- no
+#       plx-specific modes. Verified in drivers/dma/plx_dma.c: the
+#       static __plx_dma_stop (:198) readl(bar+PLX_REG_CTRL) at :203 is
+#       called directly from plx_dma_remove (:606); plx_dma_stop
+#       (:231-239) is its RCU-guarded wrapper. The static stop helper
+#       may inline into the remove RIP line, hence the alternation;
+#       plx_dma_probe is included for the same inlining reason. The
+#       deferred fault (probe stores the cookie, unbind dereferences
+#       it) needs no checker change: crash still requires the BUG
+#       header + co-located RIP + CR2 == port+0x10000+0x238 from the
+#       guest's expected_cr2 marker, and clean still requires bind
+#       rc != 0 (patched probe rejected the I/O BAR0) + done, which
+#       the plx guest prints only after logging
+#       patched-bind-rejected. See repro-plx.sh /
+#       findings4/fix-plx-harness.md.)
 #
 #   KUnit modes (sbitmap; no <rip_regex> needed): the suite name is
 #   "sbitmap" (`.name = "sbitmap"` in patches/sbitmap-kunit-test.patch,
