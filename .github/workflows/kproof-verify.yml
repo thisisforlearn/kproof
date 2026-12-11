@@ -1,8 +1,10 @@
 name: kproof kernel verify
 
-# kproof: boots a freshly built mainline kernel in QEMU and proves the
-# sbitmap batch/shallow fix (patches/sbitmap-batch-fix.patch [1/2]) with
-# its KUnit tests (patches/sbitmap-kunit-test.patch [2/2]), two legs:
+# kproof: boots a freshly built mainline kernel in QEMU and proves
+# two fixes, each baseline-vs-patched:
+#
+# sbitmap (driver=sbitmap; patches/sbitmap-batch-fix.patch [1/2] with
+# its KUnit tests patches/sbitmap-kunit-test.patch [2/2]):
 #   baseline (test patch ONLY): the KUnit cases must FAIL on unfixed
 #            code (checker mode expect-kunit-fail) -- this proves the
 #            tests bite. The guest still boots to /init and finishes.
@@ -11,16 +13,34 @@ name: kproof kernel verify
 # The tests are built in (=y), so they run during boot initcalls,
 # before /init: their KTAP output is already in the serial log when
 # the minimal guest finisher (ci/scripts/repro-sbitmap-kunit.sh) runs
-# and powers off. See ci/README.md and findings3/fix-sbitmap-harness.md.
+# and powers off. See findings3/fix-sbitmap-harness.md.
 #
-# Matrix: driver=sbitmap x {baseline, patched} = 2 jobs
-# (fail-fast: false), named "sbitmap baseline|patched". The matrix
+# selinux (driver=selinux; patches/selinux-policydb-leak-fix.patch,
+# the 3-line goto out -> goto bad fix in policydb_read()):
+#   baseline (NO patch): the static trigger's 100 malformed policy
+#            loads must LEAK (checker mode expect-leak: kmemleak
+#            predicted-site hits >= 1 AND hashtab_node slab
+#            delta >= 50).
+#   patched  (fix patch): same 100 loads must NOT leak (checker
+#            mode expect-noleak: hits == 0 AND slab delta == 0),
+#            with WRITE_RC=-22 preserved on both legs (the patch is
+#            cleanup-only). Guest driver:
+#            ci/scripts/repro-selinux-leak.sh + trigger
+#            ci/guest/selinux_trigger.c (compiled -static below);
+#            cmdline enforcing=0 kmemleak=on via run-qemu.sh.
+#            See findings3/fix-selinux-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux} x {baseline, patched} = 4 jobs
+# (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
 # actually applied by build-kernel.sh is the matrix `patch_files`
-# string, passed as PATCH_FILES (both legs apply patches -- the
-# baseline leg applies the test patch alone). Patch order matters on
-# the patched leg: fix first, tests second.
+# string, passed as PATCH_FILES, gated by the matrix
+# `build_apply_patch` env value: sbitmap legs always apply (the
+# baseline leg applies the test patch alone; order matters on the
+# patched leg: fix first, tests second), the selinux baseline leg
+# applies NOTHING (build_apply_patch=false, patch_files=""), and the
+# selinux patched leg applies the fix patch alone.
 #
 # The earlier generic PCI BAR-bind matrix is retired from this
 # workflow (its last driver, intel-ish, is superseded by sbitmap; see
@@ -37,6 +57,9 @@ name: kproof kernel verify
 # after olddefconfig). Built-in is mandatory, not =m: the cases run
 # at boot before /init, the guest loads no modules, and
 # __sbitmap_queue_get_batch() is not exported for a modular test.
+# The selinux leg likewise forces/asserts SECURITY=y,
+# SECURITY_SELINUX=y (+DEVELOP, BOOTPARAM disabled), DEBUG_KMEMLEAK=y,
+# DEBUG_FS=y and SLUB_DEBUG=y; see build-kernel.sh for the chain.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
@@ -67,12 +90,33 @@ jobs:
           # token for a non-empty env var, so none are emitted.
           #   baseline: apply_patch=false -> expect-kunit-fail
           #   patched:  apply_patch=true  -> expect-kunit-pass
+          # build_apply_patch=true on both sbitmap legs: PATCH_FILES
+          # is always applied (baseline = test patch alone).
           - driver: sbitmap
             apply_patch: false
+            build_apply_patch: "true"
             patch_files: "sbitmap-kunit-test.patch"
           - driver: sbitmap
             apply_patch: true
+            build_apply_patch: "true"
             patch_files: "sbitmap-batch-fix.patch sbitmap-kunit-test.patch"
+          # driver=selinux, two legs (no test patch exists; the
+          # trigger + kmemleak/slabinfo oracles are the proof).
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> build-kernel.sh applies
+          #             nothing (APPLY_PATCH=false path; the
+          #             zero-patch guard only fires on true)
+          #             -> expect-leak
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=selinux fix alone -> expect-noleak
+          - driver: selinux
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+          - driver: selinux
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "selinux-policydb-leak-fix.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -170,25 +214,66 @@ jobs:
         timeout-minutes: 120
         env:
           KPROOF_DRIVER: ${{ matrix.driver }}
-          # Both legs apply patches (baseline: test patch alone), so
-          # APPLY_PATCH is constant "true" here; matrix.apply_patch
-          # above is only the patched-vs-baseline discriminator for
-          # naming/checkpatch/checker mode. PATCH_FILES is the ordered
-          # list build-kernel.sh applies.
-          APPLY_PATCH: "true"
+          # APPLY_PATCH comes from the matrix build_apply_patch:
+          # sbitmap legs are always "true" (baseline applies the
+          # test patch alone), the selinux baseline leg is "false"
+          # with an empty PATCH_FILES (applies nothing, no
+          # zero-patch guard trip), the selinux patched leg is
+          # "true" with the fix patch. matrix.apply_patch above is
+          # the separate patched-vs-baseline discriminator for
+          # naming/checkpatch/checker mode. PATCH_FILES is the
+          # ordered list build-kernel.sh applies.
+          APPLY_PATCH: ${{ matrix.build_apply_patch }}
           PATCH_FILES: ${{ matrix.patch_files }}
         run: bash ci/scripts/build-kernel.sh
 
+      # Static guest trigger (selinux legs only): ci/guest/selinux_trigger.c
+      # embeds the exact 65-byte payload; compiled -static because
+      # the initramfs guest has no libc. Host smoke run: /sys/fs/
+      # selinux/load does not exist here, so every attempt OPEN_FAILs
+      # harmlessly; the PAYLOAD-LEN/HEX16 header lines are the check.
+      - name: Compile SELinux trigger helper
+        if: ${{ matrix.driver == 'selinux' }}
+        run: |
+          gcc -static -O2 -Wall -Wextra \
+            -o "$RUNNER_TEMP/selinux_trigger" ci/guest/selinux_trigger.c
+          ls -l "$RUNNER_TEMP/selinux_trigger"
+          "$RUNNER_TEMP/selinux_trigger" || true
+          "$RUNNER_TEMP/selinux_trigger" 2>&1 | grep -q 'PAYLOAD-LEN=65'
+          "$RUNNER_TEMP/selinux_trigger" 2>&1 | grep -q 'PAYLOAD-HEX16=8c:ff:7c:f9:08:00:00:00:53:45:20:4c:69:6e:75:78'
+          # Whole-array guard (sum of the 65 payload bytes): a
+          # missing trailing initializer byte would be zero-filled
+          # by the sized [65] array and pass HEX16-only checks.
+          "$RUNNER_TEMP/selinux_trigger" 2>&1 | grep -q 'PAYLOAD-SUM16=0661'
+
       - name: Build initramfs
+        env:
+          JOB_DRIVER: ${{ matrix.driver }}
         run: |
           BUSYBOX="$(dpkg -L busybox-static | grep -m1 '/busybox$')"
           export BUSYBOX
-          bash ci/scripts/make-initramfs.sh
+          if [ "$JOB_DRIVER" = "selinux" ]; then
+            # Guest driver + static trigger; applets asserted are
+            # exactly what repro-selinux-leak.sh invokes.
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-selinux-leak.sh" \
+            REPRO_BINARY="$RUNNER_TEMP/selinux_trigger" \
+            REPRO_BINARY_DEST="selinux_trigger" \
+            EXTRA_REQUIRED_APPLETS="mkdir grep cat wc sync" \
+              bash ci/scripts/make-initramfs.sh
+          else
+            bash ci/scripts/make-initramfs.sh
+          fi
 
       - name: Boot QEMU and capture serial console
         env:
           QEMU_TIMEOUT: "900"
           KPROOF_DRIVER: ${{ matrix.driver }}
+          # SELinux legs only: enforcing=0 (honored because
+          # CONFIG_SECURITY_SELINUX_DEVELOP=y) + kmemleak=on
+          # (early_param, mm/kmemleak.c). Never selinux=0 -- that
+          # would disable the load node. Empty on sbitmap legs, and
+          # run-qemu.sh emits no token for an empty env var.
+          KPROOF_APPEND_EXTRA: ${{ matrix.driver == 'selinux' && 'enforcing=0 kmemleak=on' || '' }}
           # Deliberately no KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT: the
           # sbitmap finisher needs no kproof_* cmdline parameters, and
           # run-qemu.sh emits a token only for a non-empty env var.
@@ -206,12 +291,19 @@ jobs:
         if: always()
         env:
           APPLY_PATCH: ${{ matrix.apply_patch }}
+          JOB_DRIVER: ${{ matrix.driver }}
         run: |
           if [ ! -s "$SERIAL_LOG" ]; then
             echo "::error::no serial log at $SERIAL_LOG"
             exit 1
           fi
-          if [ "$APPLY_PATCH" = "true" ]; then
+          if [ "$JOB_DRIVER" = "selinux" ]; then
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-noleak
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-leak
+            fi
+          elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass
           else
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-fail

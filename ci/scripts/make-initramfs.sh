@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Pack a minimal busybox initramfs plus the sbitmap KUnit guest
-# finisher (repro-sbitmap-kunit.sh -> /repro-sbitmap-kunit.sh; /init
-# runs it). The finisher does no triggering: the built-in KUnit cases
-# already ran during boot initcalls, before /init, so this script only
-# proves the guest reached /init and powers off.
+# Pack a minimal busybox initramfs plus the guest driver selected by
+# REPRO_SCRIPT (default: the sbitmap KUnit finisher
+# repro-sbitmap-kunit.sh -> /repro-sbitmap-kunit.sh; /init runs it).
+# The sbitmap finisher does no triggering: the built-in KUnit cases
+# already ran during boot initcalls, before /init, so it only proves
+# the guest reached /init and powers off. The selinux guest driver
+# (REPRO_SCRIPT=repro-selinux-leak.sh) instead runs the static C
+# trigger packed from REPRO_BINARY (below) and drives the
+# kmemleak/slabinfo protocol itself.
 # No kernel modules are packed: the build installs no
 # modules into the staging tree and everything is built into the
 # kernel (see build-kernel.sh; the KUnit test CONFIG_SBITMAP_KUNIT_TEST
@@ -17,14 +21,30 @@
 # Optional environment:
 #   INITRAMFS_IMAGE - output image (default: <INITRAMFS_DIR>.cpio.gz)
 #   BUSYBOX         - static busybox binary (default: first busybox in PATH)
-#   REPRO_SCRIPT    - guest finisher script
+#   REPRO_SCRIPT    - guest driver script
 #                     (default: repro-sbitmap-kunit.sh next to this
-#                     file; packed as /repro-sbitmap-kunit.sh)
+#                     file; packed under its own basename and run by
+#                     /init -- the historical default name is
+#                     unchanged for the sbitmap leg)
+#   REPRO_BINARY    - optional static guest helper binary to pack as
+#                     /$REPRO_BINARY_DEST (selinux leg: the compiled
+#                     ci/guest/selinux_trigger.c as /selinux_trigger).
+#                     Must be statically linked (the guest has no
+#                     libc -- built like the busybox check below).
+#   REPRO_BINARY_DEST - guest name for REPRO_BINARY
+#                     (default: selinux_trigger)
+#   EXTRA_REQUIRED_APPLETS - extra busybox applets the selected
+#                     guest driver uses, asserted against the
+#                     busybox applet list in addition to the default
+#                     set (selinux leg: "mkdir grep cat wc sync")
 set -euo pipefail
 
 : "${INITRAMFS_DIR:?INITRAMFS_DIR must be set}"
 INITRAMFS_IMAGE="${INITRAMFS_IMAGE:-${INITRAMFS_DIR%/}.cpio.gz}"
 REPRO_SCRIPT="${REPRO_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/repro-sbitmap-kunit.sh}"
+REPRO_BINARY="${REPRO_BINARY:-}"
+REPRO_BINARY_DEST="${REPRO_BINARY_DEST:-selinux_trigger}"
+EXTRA_REQUIRED_APPLETS="${EXTRA_REQUIRED_APPLETS:-}"
 BUSYBOX="${BUSYBOX:-$(command -v busybox || true)}"
 
 # Fail if the output image resolves inside the staging directory: the
@@ -75,6 +95,25 @@ if [ ! -f "$REPRO_SCRIPT" ]; then
     echo "::error::$REPRO_SCRIPT not found" >&2
     exit 1
 fi
+if [ -n "$REPRO_BINARY" ]; then
+    if [ ! -f "$REPRO_BINARY" ]; then
+        echo "::error::$REPRO_BINARY not found (compile ci/guest/selinux_trigger.c with gcc -static first)" >&2
+        exit 1
+    fi
+    # Guest name only: REPRO_BINARY_DEST must be a bare basename.
+    case "$REPRO_BINARY_DEST" in
+        */*|*..*|'')
+            echo "::error::REPRO_BINARY_DEST '$REPRO_BINARY_DEST' must be a bare file name" >&2
+            exit 1
+            ;;
+    esac
+    # Same libc rule as busybox below: a dynamically linked helper
+    # cannot run in the guest. The workflow compiles it `-static`.
+    if command -v ldd >/dev/null 2>&1 && ldd "$REPRO_BINARY" 2>/dev/null | grep '=>' >/dev/null; then
+        echo "::error::$REPRO_BINARY is dynamically linked; the guest has no libc. Rebuild with gcc -static." >&2
+        exit 1
+    fi
+fi
 # A dynamically linked busybox cannot run in the guest: the initramfs only
 # carries busybox itself.
 if command -v ldd >/dev/null 2>&1 && ldd "$BUSYBOX" 2>/dev/null | grep '=>' >/dev/null; then
@@ -97,7 +136,12 @@ chmod 0755 "$INITRAMFS_DIR/bin/busybox"
 # The finisher needs no setsid/child shell (nothing in the guest can
 # oops -- the KUnit cases already ran before /init), no cat/ls/basename
 # (no cmdline/sysfs parsing), and no other tools.
-required_applets="sh mount sleep poweroff printf"
+# EXTRA_REQUIRED_APPLETS extends the set for guest drivers that use
+# more (repro-selinux-leak.sh: mkdir for the mountpoints, grep/cat
+# for the slabinfo/kmemleak dumps, wc for the report line count,
+# sync before the scans -- all already in the symlink superset
+# below, but now asserted for this leg instead of assumed).
+required_applets="sh mount sleep poweroff printf $EXTRA_REQUIRED_APPLETS"
 if ! applet_list="$("$BUSYBOX" --list 2>/dev/null)"; then
     applet_list="$("$BUSYBOX" --list-full 2>/dev/null)" || {
         echo "::error::could not list applets from $BUSYBOX (--list and --list-full both failed)" >&2
@@ -131,25 +175,38 @@ do
     ln -sf busybox "$INITRAMFS_DIR/bin/$applet"
 done
 
-cp "$REPRO_SCRIPT" "$INITRAMFS_DIR/repro-sbitmap-kunit.sh"
-chmod 0755 "$INITRAMFS_DIR/repro-sbitmap-kunit.sh"
+# Pack the guest driver under its own basename and run that from
+# /init (default sbitmap name unchanged). The heredoc below is
+# unquoted only so $guest_script_name expands; the body contains no
+# other $ references.
+guest_script_name="$(basename "$REPRO_SCRIPT")"
+cp "$REPRO_SCRIPT" "$INITRAMFS_DIR/$guest_script_name"
+chmod 0755 "$INITRAMFS_DIR/$guest_script_name"
 
-cat > "$INITRAMFS_DIR/init" <<'EOF'
+if [ -n "$REPRO_BINARY" ]; then
+    cp "$REPRO_BINARY" "$INITRAMFS_DIR/$REPRO_BINARY_DEST"
+    chmod 0755 "$INITRAMFS_DIR/$REPRO_BINARY_DEST"
+    echo "Packed guest helper $REPRO_BINARY as /$REPRO_BINARY_DEST"
+fi
+
+cat > "$INITRAMFS_DIR/init" <<EOF
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# PID 1: mount the pseudo filesystems, run the guest finisher, then
-# power off. (The sbitmap KUnit KTAP output was already emitted during
-# boot initcalls, before this /init started.)
+# PID 1: mount the pseudo filesystems, run the guest driver, then
+# power off. (On the sbitmap leg the KUnit KTAP output was already
+# emitted during boot initcalls, before this /init started; the
+# selinux guest driver does its own mounts/trigger/scans.)
 export PATH=/bin
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/sh /repro-sbitmap-kunit.sh
-echo "KPROOF-REPRO: init wrapper: guest finisher returned, powering off"
+/bin/sh /$guest_script_name
+echo "KPROOF-REPRO: init wrapper: guest driver returned, powering off"
 poweroff -f
 EOF
 chmod 0755 "$INITRAMFS_DIR/init"
+unset guest_script_name
 
 # No modules are packed (see header): nothing to warn about here.
 echo "Packing initramfs from $INITRAMFS_DIR (no kernel modules)"

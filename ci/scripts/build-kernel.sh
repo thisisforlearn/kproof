@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
-# m_can_pci, sbitmap, dw_mmc_pci; see ci/README.md). The current workflow
-# matrix is sbitmap-only (KUnit, two-leg); the BAR-bind cases are kept
-# for history and are not referenced by the workflow.
+# m_can_pci, sbitmap, dw_mmc_pci, selinux; see ci/README.md). The current
+# workflow matrix is sbitmap (KUnit, two-leg) plus selinux (kmemleak/
+# slabinfo, two-leg); the BAR-bind cases are kept for history and are
+# not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci (selects the
-#                     config symbols forced =y below; fail-loud otherwise)
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux (selects
+#                     the config symbols forced =y below; fail-loud otherwise)
 #
 # Only the bzImage is built. The guest loads no modules (everything the
 # repro path needs is built-in, see below), so no module-install or
@@ -37,7 +38,11 @@
 #                   fails loud, as does any listed file that is missing
 #                   -- the error names the missing file). The workflow
 #                   sets APPLY_PATCH=true on BOTH sbitmap legs (the
-#                   baseline leg applies the test patch alone); the
+#                   baseline leg applies the test patch alone) and on
+#                   the selinux PATCHED leg; the selinux BASELINE leg
+#                   sets APPLY_PATCH=false with an empty PATCH_FILES,
+#                   which applies nothing and does not trip the guard
+#                   (the guard only fires when APPLY_PATCH=true). The
 #                   matrix `apply_patch` flag is a separate, workflow-
 #                   local discriminator for patched-vs-baseline naming,
 #                   checkpatch, and checker-mode selection.
@@ -46,12 +51,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux)" >&2
         exit 1
         ;;
 esac
@@ -126,6 +131,28 @@ CONFIG="$BUILD_DIR/.config"
 #     x86_64 is not in the arch list, so COMPILE_TEST=y is REQUIRED here
 #     (asserted only in this case), plus MMC (menuconfig, depends on
 #     HAS_IOMEM, drivers/mmc/Kconfig:6-8).
+#   selinux: SECURITY_SELINUX depends on SECURITY_NETWORK && AUDIT &&
+#     NET && INET (security/selinux/Kconfig:2-4, =y never =m -- the
+#     load node lives in selinuxfs and must exist policy-less at boot);
+#     SECURITY_NETWORK depends on SECURITY (security/Kconfig:99-102),
+#     SECURITY on SYSFS && MULTIUSER (:73-76). x86_64 defconfig already
+#     ships SECURITY/SECURITY_NETWORK/SECURITY_SELINUX/AUDIT/NET/
+#     DEBUG_KERNEL =y (arch/x86/configs/x86_64_defconfig), so forcing
+#     them here is belt-and-braces and the =y asserts below catch any
+#     defconfig drift. SECURITY_SELINUX_DEVELOP (selinux/Kconfig:26-29,
+#     default y) is required for the enforcing=0 boot parameter;
+#     SECURITY_SELINUX_BOOTPARAM is DISABLED here (defconfig enables
+#     it) so no selinux=0-style kill switch exists on this kernel --
+#     run-qemu.sh passes enforcing=0 and never selinux=0.
+#     DEBUG_KMEMLEAK depends on DEBUG_KERNEL && HAVE_DEBUG_KMEMLEAK
+#     and selects DEBUG_FS (mm/Kconfig.debug:201-209); DEBUG_FS is
+#     forced explicitly too. SLUB_DEBUG depends on SYSFS && !SLUB_TINY
+#     (:48-52; SLUB_TINY disabled here) -- its poisoning aids kmemleak.
+#     DEBUG_KMEMLEAK_MEM_POOL_SIZE is raised to 100000 (default 16000,
+#     :226-230) and AUTO_SCAN kept =y (:246-249); the guest still
+#     drives manual clear/scan rounds. SECURITYFS (security/Kconfig:
+#     91-97) is forced as in the report's fragment (the load node
+#     itself is selinuxfs, not securityfs). PROC_FS gives slabinfo.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -173,6 +200,35 @@ case "$KPROOF_DRIVER" in
             -e MMC_DW_PCI
         ASSERT_SYMBOLS="CONFIG_COMPILE_TEST CONFIG_MMC CONFIG_MMC_DW CONFIG_MMC_DW_PCI"
         ;;
+    selinux)
+        # Built-in only (=y, never =m): the guest loads no modules and
+        # the policy-load path + kmemleak must exist policy-less at
+        # boot. Dependencies (SECURITY_NETWORK, AUDIT, NET, INET,
+        # DEBUG_KERNEL, SYSFS, PROC_FS, SLUB) are forced too so the
+        # asserted symbols below cannot silently drop at olddefconfig;
+        # SECURITY_SELINUX=y then transitively proves the chain.
+        scripts/config --file "$CONFIG" \
+            -e SECURITY \
+            -e SECURITY_NETWORK \
+            -e AUDIT \
+            -e NET \
+            -e INET \
+            -e SECURITY_SELINUX \
+            -e SECURITY_SELINUX_DEVELOP \
+            -e SECURITYFS \
+            -e DEBUG_KERNEL \
+            -e DEBUG_KMEMLEAK \
+            -e DEBUG_FS \
+            -e DEBUG_KMEMLEAK_AUTO_SCAN \
+            -e SLUB \
+            -e SLUB_DEBUG \
+            -e SYSFS \
+            -e PROC_FS \
+            -d SLUB_TINY \
+            -d SECURITY_SELINUX_BOOTPARAM \
+            --set-val DEBUG_KMEMLEAK_MEM_POOL_SIZE 100000
+        ASSERT_SYMBOLS="CONFIG_SECURITY CONFIG_SECURITY_NETWORK CONFIG_SECURITY_SELINUX CONFIG_SECURITY_SELINUX_DEVELOP CONFIG_SECURITYFS CONFIG_DEBUG_KERNEL CONFIG_DEBUG_KMEMLEAK CONFIG_DEBUG_FS CONFIG_SLUB_DEBUG"
+        ;;
 esac
 
 make O="$BUILD_DIR" olddefconfig
@@ -180,7 +236,11 @@ make O="$BUILD_DIR" olddefconfig
 # The tweaks above must survive olddefconfig. Exact `=y` only (never
 # y-or-m): the guest loads no modules, so `=m` for any of these would
 # silently produce an unbootable-for-this-repro kernel (audit M3).
-# COMPILE_TEST=y is asserted only in the dw_mmc_pci case above.
+# COMPILE_TEST=y is asserted only in the dw_mmc_pci case above; the
+# selinux case asserts its SECURITY/SELINUX/KMEMLEAK/SLUB_DEBUG set
+# (see that case). If a selinux symbol cannot be =y on the x86_64
+# defconfig base, this assert fails loud in CI -- that is intended:
+# do not weaken it to =m.
 COMMON_ASSERT="CONFIG_PCI CONFIG_DEVTMPFS CONFIG_BLK_DEV_INITRD CONFIG_RD_GZIP CONFIG_SERIAL_8250 CONFIG_SERIAL_8250_CONSOLE CONFIG_BINFMT_SCRIPT CONFIG_DEBUG_INFO_NONE"
 for sym in $COMMON_ASSERT $ASSERT_SYMBOLS; do
     if ! grep -q "^${sym}=y$" "$CONFIG"; then

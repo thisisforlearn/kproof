@@ -32,6 +32,17 @@
 #                     prefix (0x00|0x38|0x70 in the BAR matrix); forwarded
 #                     as kproof_off=
 #   KPROOF_DEVHINT  - ne2k|piix3-ide; forwarded as kproof_devhint=
+#   KPROOF_APPEND_EXTRA - extra whitespace-separated key=value kernel
+#                     cmdline tokens appended verbatim after
+#                     validation (selinux leg: "enforcing=0
+#                     kmemleak=on" -- enforcing=0 needs
+#                     CONFIG_SECURITY_SELINUX_DEVELOP=y; kmemleak=on
+#                     is the early_param in mm/kmemleak.c. NEVER add
+#                     selinux=0 here: it disables SELinux and the
+#                     /sys/fs/selinux/load node the trigger needs).
+#                     Each token must match [A-Za-z0-9_]+=[A-Za-z0-9_.,-]*
+#                     or the script fails loud. Unset/empty (the
+#                     sbitmap legs) emits nothing.
 #                     Each KPROOF_* token is appended to -append only
 #                     when its env var is set AND non-empty (validated:
 #                     driver/devhint are [a-z0-9_-], bar is decimal, off
@@ -115,6 +126,28 @@ if [ -n "${KPROOF_DEVHINT:-}" ]; then
             exit 1 ;;
     esac
     KPROOF_APPEND="$KPROOF_APPEND kproof_devhint=$KPROOF_DEVHINT"
+fi
+if [ -n "${KPROOF_APPEND_EXTRA:-}" ]; then
+    for _token in $KPROOF_APPEND_EXTRA; do
+        case "$_token" in
+            *=*) ;;
+            *)
+                echo "::error::KPROOF_APPEND_EXTRA token '$_token' is not key=value" >&2
+                exit 1 ;;
+        esac
+        case "${_token%%=*}" in
+            *[!A-Za-z0-9_]*|'')
+                echo "::error::KPROOF_APPEND_EXTRA token '$_token' has an invalid key (expected [A-Za-z0-9_]+)" >&2
+                exit 1 ;;
+        esac
+        case "${_token#*=}" in
+            *[!A-Za-z0-9_.,-]*)
+                echo "::error::KPROOF_APPEND_EXTRA token '$_token' has invalid value characters (expected [A-Za-z0-9_.,-])" >&2
+                exit 1 ;;
+        esac
+        KPROOF_APPEND="$KPROOF_APPEND $_token"
+    done
+    unset _token
 fi
 unset _offhex
 

@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vaibhav (kproof)
-# Evaluate the QEMU serial log: either the sbitmap KUnit harness
-# (current workflow matrix; ci/README.md) or, for history, the generic
-# PCI BAR-bind reproducer (matrix drivers: m_can_pci, intel-ish,
-# dw_mmc_pci; findings3/fix-bar-harness.md). The BAR modes are kept
-# intact and unreferenced by the current sbitmap-only workflow.
+# Evaluate the QEMU serial log: the sbitmap KUnit harness
+# (ci/README.md), the SELinux policydb leak harness (expect-leak /
+# expect-noleak below), or, for history, the generic PCI BAR-bind
+# reproducer (matrix drivers: m_can_pci, intel-ish, dw_mmc_pci;
+# findings3/fix-bar-harness.md). The BAR modes are kept intact and
+# unreferenced by the current workflow.
 #
 # Usage:
 #   check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail>
+#   check-log.sh <serial.log> <expect-leak|expect-noleak>
 #   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
 #   <rip_regex> (BAR modes only) is a grep -E alternation of the
 #   expected faulting / probe-path symbol names for the matrix driver
@@ -67,13 +69,47 @@
 #       iomapping), and the guest "done" marker. A silent skip cannot
 #       pass.
 #
+#   SELinux modes (no <rip_regex> needed; guest driver
+#   repro-selinux-leak.sh + static trigger /selinux_trigger, design
+#   findings3/selinux-leak-ci.md §5, ci/README.md). Both modes share
+#   the same sanity gates and differ only in the leak verdict:
+#     - done marker: guest prints "KPROOF-REPRO: done" ONLY if the
+#       trigger completed (helper rc 0); either mode fails without it.
+#     - payload proof: helper summary "WRITE_RC=-22 count=100" AND
+#       exactly 100 "LOAD_ATTEMPT <k> WRITE_RC=-22" lines AND no
+#       LOAD_ATTEMPT with any other WRITE_RC (65 = accepted blob,
+#       -13 = permission gate, -1/other = wrong path -- all mean
+#       the payload never reached the intended size_check).
+#     - slab delta: SLAB-BEFORE/SLAB-AFTER hashtab_node active_objs
+#       (field 2 of the /proc/slabinfo line) parsed from the log.
+#     - kmemleak hits: block-wise count over the guest's
+#       KMEMLEAK-BEGIN..KMEMLEAK-END dump -- a block counts iff it
+#       contains a predicted alloc frame (common_read|str_read|
+#       hashtab_init|__hashtab_insert|hashtab_insert) AND contains
+#       "policydb_read" (report §5.1). Missing BEGIN/END markers =
+#       setup failure (kmemleak file missing/unreadable), never pass.
+#   expect-leak (baseline, must leak): PASS requires kmemleak hits
+#       >= 1 AND slab delta >= 50 (100 attempts leak exactly one
+#       hashtab_node each; >=50 tolerates unrelated guest activity
+#       -- report §3.2/§5.2). Zero hits after the guest's scan
+#       rounds is INCONCLUSIVE (invalid run: a no-leak baseline
+#       proves nothing about the patch; re-run),
+#       slab evidence alone never passes this mode.
+#   expect-noleak (patched, must not leak): PASS requires hits == 0
+#       AND slab delta == 0 EXACTLY (report §5.2: any nonzero delta
+#       fails; no tolerance -- hashtab_node objects cannot vanish
+#       without being freed, so delta > 0 catches what kmemleak's
+#       conservative scan missed; delta < 0 is likewise impossible
+#       noise in this guest and fails). The patch is cleanup-only,
+#       so WRITE_RC=-22 must be preserved on this leg too.
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -87,14 +123,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -179,6 +215,68 @@ check_cr2() {
     echo "CR2 check OK: 0x$cr2_hex == BAR port + 0x10000 + fault offset"
 }
 
+# --- SELinux policydb leak signatures (expect-leak / expect-noleak) -------
+# Shared sanity gates for both SELinux modes (see header). Sets
+# selinux_hits / selinux_delta / slab_before / slab_after for the
+# mode-specific verdicts. Every failure here is a setup/payload
+# failure (INCONCLUSIVE in report §5.2 terms), never a leak verdict:
+# the -22 result must be identical on both legs because the patch
+# under test changes cleanup only.
+selinux_common_checks() {
+    # Done marker: the guest prints it only when the trigger helper
+    # exited 0 (all 100 writes -22); a panic/hang/setup failure
+    # before that prints no done marker.
+    grep -q 'KPROOF-REPRO: done' "$LOG" || \
+        fail "SELinux guest never completed (no 'KPROOF-REPRO: done' marker; trigger did not finish 100 writes, or guest crashed/hung -- see SETUP_FAIL/TRIGGER_RC lines above if present)"
+
+    # Payload proof (report §5.1 load sanity): helper summary AND
+    # the per-attempt count, with no deviating attempt anywhere.
+    grep -q 'WRITE_RC=-22 count=100' "$LOG" || \
+        fail "no helper summary 'WRITE_RC=-22 count=100' in $LOG (payload/trigger did not complete: open/write failed, wrong blob, or /selinux_trigger missing -- INCONCLUSIVE, not a leak result)"
+    attempt_ok=$(grep -cE 'LOAD_ATTEMPT [0-9]+ WRITE_RC=-22([[:space:]]|$)' "$LOG" || true)
+    [ "$attempt_ok" -eq 100 ] || \
+        fail "expected exactly 100 'LOAD_ATTEMPT <k> WRITE_RC=-22' lines, found $attempt_ok (payload did not reach the intended size_check 100 times)"
+    if grep -E 'LOAD_ATTEMPT [0-9]+ WRITE_RC=' "$LOG" | grep -qvE 'WRITE_RC=-22([[:space:]]|$)'; then
+        echo "deviating LOAD_ATTEMPT lines in $LOG:" >&2
+        grep -E 'LOAD_ATTEMPT [0-9]+ WRITE_RC=' "$LOG" | grep -vE 'WRITE_RC=-22([[:space:]]|$)' >&2 || true
+        fail "LOAD_ATTEMPT WRITE_RC deviates from -22 (65=blob accepted, -13=permission gate, other=open/path failure; payload never reached the intended check -- INCONCLUSIVE)"
+    fi
+
+    # Slab delta (report §3.2): field 2 (active_objs) of the
+    # hashtab_node /proc/slabinfo line, from the guest's
+    # SLAB-BEFORE:/SLAB-AFTER: markers (last occurrence wins).
+    slab_before=$(sed -n 's/.*SLAB-BEFORE:[[:space:]]*hashtab_node[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
+    slab_after=$(sed -n 's/.*SLAB-AFTER:[[:space:]]*hashtab_node[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LOG" | tail -n 1)
+    [ -n "$slab_before" ] || \
+        fail "no parseable 'SLAB-BEFORE: hashtab_node <active_objs>' line in $LOG (slabinfo snapshot missing -- guest setup failure, INCONCLUSIVE)"
+    [ -n "$slab_after" ] || \
+        fail "no parseable 'SLAB-AFTER: hashtab_node <active_objs>' line in $LOG (slabinfo snapshot missing -- guest setup failure, INCONCLUSIVE)"
+    selinux_delta=$((slab_after - slab_before))
+
+    # Kmemleak hits (report §5.1): block-wise over the dumped
+    # report. A block (starting at "unreferenced object") counts
+    # iff it holds a predicted alloc frame AND policydb_read.
+    grep -q 'KMEMLEAK-BEGIN' "$LOG" && grep -q 'KMEMLEAK-END' "$LOG" || \
+        fail "no KMEMLEAK-BEGIN/KMEMLEAK-END dump section in $LOG (kmemleak file missing -- CONFIG_DEBUG_KMEMLEAK/debugfs setup failure, INCONCLUSIVE)"
+    selinux_hits=$(sed -n '/KMEMLEAK-BEGIN/,/KMEMLEAK-END/p' "$LOG" | awk '
+        /unreferenced object/ {
+            if (inblock && site && poly) hits++
+            inblock = 1; site = 0; poly = 0
+        }
+        inblock {
+            if ($0 ~ /common_read|str_read|hashtab_init|__hashtab_insert|hashtab_insert/) site = 1
+            if ($0 ~ /policydb_read/) poly = 1
+        }
+        END {
+            if (inblock && site && poly) hits++
+            print hits + 0
+        }')
+    case "$selinux_hits" in
+        ''|*[!0-9]*) fail "could not count kmemleak hits in $LOG (awk extraction failed)" ;;
+    esac
+    echo "SELinux leak evidence: WRITE_RC=-22 x$attempt_ok, slab hashtab_node $slab_before -> $slab_after (delta $selinux_delta), kmemleak predicted-site hits $selinux_hits"
+}
+
 case "$MODE" in
 expect-crash)
     if [ "$crash_ok" = true ]; then
@@ -236,7 +334,33 @@ expect-kunit-fail)
     fi
     echo "PASS: sbitmap KUnit tests bite on baseline ($kunit_not_ok_count not-ok line(s), $kunit_ok_count ok line(s), KTAP header present, guest finisher completed)"
     ;;
+expect-leak)
+    selinux_common_checks
+    # Baseline must leak at BOTH oracles (report §5.2): the kmemleak
+    # backtrace ties the leak to policydb_read; slab delta alone
+    # never passes (it cannot attribute the objects).
+    if [ "$selinux_hits" -eq 0 ]; then
+        fail "baseline INCONCLUSIVE: 0 kmemleak predicted-site hits (common_read/str_read/hashtab_init/__hashtab_insert + policydb_read in the same block) after the guest scan rounds, slab delta=$selinux_delta -- a no-leak baseline proves nothing about the patch; treat as invalid run and re-run (kmemleak may not have caught up if delta >= 50)"
+    fi
+    if [ "$selinux_delta" -lt 50 ]; then
+        fail "baseline INCONCLUSIVE: slab delta=$selinux_delta (< 50; 100 attempts should leak +100 hashtab_node objects) despite $selinux_hits kmemleak hit(s) -- inconsistent evidence, invalid run; re-run"
+    fi
+    echo "PASS: SELinux leak reproduced on baseline ($selinux_hits kmemleak predicted-site hit block(s), slab delta $selinux_delta >= 50, WRITE_RC=-22 x100 preserved, guest done)"
+    ;;
+expect-noleak)
+    selinux_common_checks
+    # Patched kernel must leak at NEITHER oracle (report §5.2):
+    # any hit block or any nonzero slab delta fails. Delta is
+    # exact-0 -- no tolerance (see header).
+    if [ "$selinux_hits" -gt 0 ]; then
+        fail "patched kernel still leaks: $selinux_hits kmemleak predicted-site hit block(s) (common_read/str_read/hashtab_init/__hashtab_insert + policydb_read); slab delta=$selinux_delta"
+    fi
+    if [ "$selinux_delta" -ne 0 ]; then
+        fail "patched kernel still leaks: hashtab_node slab delta=$selinux_delta (must be exactly 0; nonzero delta despite 0 kmemleak hits means the conservative scan missed live leaks -- investigate, do not whitelist)"
+    fi
+    echo "PASS: no SELinux leak on patched kernel (0 kmemleak predicted-site hits, slab delta 0, WRITE_RC=-22 x100 preserved, guest done)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-crash or expect-clean)"
     ;;
 esac
