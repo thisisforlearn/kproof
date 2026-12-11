@@ -1,27 +1,360 @@
-REFERENCE ONLY — do not send this file. Send the two patch files
-directly (they are a numbered series):
+HOW TO SEND (manual webmail, no git send-email needed):
+1. Copy EMAIL 1/2 block (between the EMAIL 1/2 START/END markers)
+   into a new Proton Mail message: paste the To/Cc/Subject values
+   into the header fields, then the body+diff below them.
+   Send it. Then do the same with EMAIL 2/2.
+2. Send plain text only (Proton: plain text mode), do not let the
+   editor rewrap lines or convert tabs.
 
-git send-email --to=axboe@kernel.dk \
-  --cc=linux-block@vger.kernel.org \
-  --cc=linux-kernel@vger.kernel.org \
-  patches/sbitmap-batch-fix.patch patches/sbitmap-kunit-test.patch
+==================== EMAIL 1/2 START ====================
+To: Jens Axboe <axboe@kernel.dk>
+Cc: linux-block@vger.kernel.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH 1/2] sbitmap: fix batch allocation skipping last-bit-free word
 
-Series summary (for your own reference when replying to reviews):
+__sbitmap_queue_get_batch() skips a word when
+val == (1UL << (map_depth - 1)) - 1, i.e. when every bit except the
+last is set. That is wrong for nr_tags == 1: the last free bit should
+be allocated (mask 1 at offset map_depth - 1, after the existing
+>> nr normalisation). An empty depth=1 bitmap therefore always
+returns 0, and a bitmap whose words are all in that state does too.
+Delete the skip entirely; find_first_zero_bit() plus the existing
+nr + nr_tags <= map_depth test already reject words that cannot
+satisfy the request, so semantics for nr_tags > 1 are unchanged.
 
-[PATCH 1/2] sbitmap: fix batch allocation skipping last-bit-free word
-- __sbitmap_queue_get_batch() skips a word whose only free bit is
-  the last one; an empty depth=1 bitmap always returns 0.
-- Also fixes 1UL<<nr_tags UB at nr_tags == BITS_PER_LONG and the
-  shallow-depth allowances summing to shallow-1.
-- Fixes: (see patch file for the proven introducing commits)
+The same function computes ((1UL << nr_tags) - 1) << nr, which is
+undefined behaviour when nr_tags == BITS_PER_LONG (reachable when
+nr == 0 in a full-width empty word) and for nr_tags <= 0. Guard
+1 <= nr_tags <= BITS_PER_LONG up front (returning 0 otherwise, which
+matches the previous outcome for nr_tags > BITS_PER_LONG since no
+single word can hold such a run) and build the mask as
+(~0UL >> (BITS_PER_LONG - nr_tags)) << nr, whose shift is always
+in range; nr_tags == BITS_PER_LONG then correctly yields ~0UL.
 
-[PATCH 2/2] sbitmap: add KUnit tests for batch and shallow allocation
-- New lib/tests/sbitmap_kunit.c (7 cases) covering all three bugs.
+__map_depth_with_shallow() distributes a whole-bitmap shallow_depth
+over the words, but its per-word remainder test
+(reminder >= (index + 1) * word_depth) loses one bit for many uneven
+geometries: e.g. depth=7, shift=2, shallow=4 gives allowances
+[2, 1] instead of summing to 4, and depth=100, shift=6,
+shallow=10 gives [6, 3] instead of summing to 10. Replace it with
+differences of floor(cumulative_bits * shallow_depth / depth) at
+the word boundaries, which telescope to exactly shallow_depth for
+every geometry. Only the distribution of remainder bits changes;
+the whole-bitmap total documented since commit 42e6c6ce03fd becomes
+exact.
 
-Testing (QEMU, KTAP serial evidence, run
-https://github.com/thisisforlearn/kproof/actions/runs/48759285163):
-- Kernel + test patch only:  # sbitmap: pass:2 fail:5 total:7
-  (tests bite on unfixed code)
-- Kernel + fix + test:       # sbitmap: pass:7 fail:0 total:7
-- checkpatch --strict: 0 errors on both patches;
-  git send-email --dry-run clean on the series.
+In-tree impact today is limited because blk-mq falls back to the
+single-tag path when batch allocation returns 0, and affected
+elevators are at most one request stricter than configured. The
+API contracts themselves are nevertheless violated, and a direct
+caller has no such fallback.
+
+Testing: new KUnit suite in [PATCH 2/2]: test-only kernel reports
+'# sbitmap: pass:2 fail:5 total:7'; with this fix
+'# sbitmap: pass:7 fail:0 total:7' (QEMU run
+https://github.com/thisisforlearn/kproof/actions/runs/48776777043).
+checkpatch --strict: 0 errors.
+
+Fixes: 9672b0d43782 ("sbitmap: add __sbitmap_queue_get_batch()")
+Fixes: 42e6c6ce03fd ("lib/sbitmap: convert shallow_depth from one word to the whole sbitmap")
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/lib/sbitmap.c b/lib/sbitmap.c
+index 4d188d0..2e647b1 100644
+--- a/lib/sbitmap.c
++++ b/lib/sbitmap.c
+@@ -212,20 +212,27 @@ static unsigned int __map_depth_with_shallow(const struct sbitmap *sb,
+ 					     int index,
+ 					     unsigned int shallow_depth)
+ {
+-	u64 shallow_word_depth;
+-	unsigned int word_depth, reminder;
++	unsigned int word_depth;
++	u64 start, end;
+ 
+ 	word_depth = __map_depth(sb, index);
+ 	if (shallow_depth >= sb->depth)
+ 		return word_depth;
+ 
+-	shallow_word_depth = word_depth * shallow_depth;
+-	reminder = do_div(shallow_word_depth, sb->depth);
+-
+-	if (reminder >= (index + 1) * word_depth)
+-		shallow_word_depth++;
++	/*
++	 * The allowance for this word is the difference between the
++	 * cumulative proportional boundaries at the end and the start
++	 * of the word, so the per-word allowances telescope to exactly
++	 * shallow_depth over the whole bitmap.
++	 */
++	start = (u64)index << sb->shift;
++	end = start + word_depth;
++	end *= shallow_depth;
++	do_div(end, sb->depth);
++	start *= shallow_depth;
++	do_div(start, sb->depth);
+ 
+-	return (unsigned int)shallow_word_depth;
++	return end - start;
+ }
+ 
+ static int sbitmap_find_bit(struct sbitmap *sb,
+@@ -522,6 +529,8 @@ unsigned long __sbitmap_queue_get_batch(struct sbitmap_queue *sbq, int nr_tags,
+ 
+ 	if (unlikely(sb->round_robin))
+ 		return 0;
++	if (nr_tags <= 0 || nr_tags > BITS_PER_LONG)
++		return 0;
+ 
+ 	depth = READ_ONCE(sb->depth);
+ 	hint = update_alloc_hint_before_get(sb, depth);
+@@ -536,14 +545,12 @@ unsigned long __sbitmap_queue_get_batch(struct sbitmap_queue *sbq, int nr_tags,
+ 
+ 		sbitmap_deferred_clear(map, 0, 0, 0);
+ 		val = READ_ONCE(map->word);
+-		if (val == (1UL << (map_depth - 1)) - 1)
+-			goto next;
+ 
+ 		nr = find_first_zero_bit(&val, map_depth);
+ 		if (nr + nr_tags <= map_depth) {
+ 			atomic_long_t *ptr = (atomic_long_t *) &map->word;
+ 
+-			get_mask = ((1UL << nr_tags) - 1) << nr;
++			get_mask = (~0UL >> (BITS_PER_LONG - nr_tags)) << nr;
+ 			while (!atomic_long_try_cmpxchg(ptr, &val,
+ 							  get_mask | val))
+ 				;
+@@ -555,7 +562,6 @@ unsigned long __sbitmap_queue_get_batch(struct sbitmap_queue *sbq, int nr_tags,
+ 				return get_mask;
+ 			}
+ 		}
+-next:
+ 		/* Jump to next index. */
+ 		if (++index >= sb->map_nr)
+ 			index = 0;
+==================== EMAIL 1/2 END ======================
+
+==================== EMAIL 2/2 START ====================
+To: Jens Axboe <axboe@kernel.dk>
+Cc: linux-block@vger.kernel.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH 2/2] sbitmap: add KUnit tests for batch and shallow allocation
+
+Add a KUnit suite covering the batch-allocation edge cases fixed by
+the preceding patch and the shallow-depth distribution:
+
+- depth=1 batch allocation of the only (last) bit;
+- allocating the last free bit of a full-width word;
+- allocating when every word has only its last bit free;
+- a full BITS_PER_LONG batch request (nr_tags == BITS_PER_LONG);
+- rejection of nr_tags <= 0 and nr_tags > BITS_PER_LONG;
+- shallow allocation summing to the requested shallow_depth for
+  uneven geometries (depth=7/shift=2/shallow=4 and, on 64-bit,
+  depth=100/shift=6/shallow=10).
+
+These are new tests in a suite that does not exist yet; the cases
+fail on the unfixed code (except the invalid-nr_tags guard, which
+already passes on x86-64) and pass with the fix.
+
+The test must be built-in (=y), not a module, because
+__sbitmap_queue_get_batch() is not exported; do not add an export
+just for the test. Config fragment:
+
+CONFIG_KUNIT=y
+CONFIG_SBITMAP=y
+CONFIG_SBITMAP_KUNIT_TEST=y
+
+Testing: on unfixed code these cases fail (pass:2 fail:5);
+with [PATCH 1/2] all pass (pass:7 fail:0) -- QEMU run
+https://github.com/thisisforlearn/kproof/actions/runs/48776777043.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/lib/Kconfig.debug b/lib/Kconfig.debug
+index 2d22638..322618a 100644
+--- a/lib/Kconfig.debug
++++ b/lib/Kconfig.debug
+@@ -3571,6 +3571,23 @@ config GLOB_KUNIT_TEST
+ 
+ 	  If unsure, say N
+ 
++config SBITMAP_KUNIT_TEST
++	tristate "KUnit test for sbitmap queue allocation" if !KUNIT_ALL_TESTS
++	depends on KUNIT
++	select SBITMAP
++	default KUNIT_ALL_TESTS
++	help
++	  Enable this option to test sbitmap queue allocation at runtime.
++
++	  This test suite verifies the correctness of
++	  __sbitmap_queue_get_batch() and sbitmap_queue_get_shallow(),
++	  including edge cases for the last bit of a word, a full-word
++	  batch request, and uneven word depths with a shallow depth.
++	  The test must be built-in (=y), not a module, because
++	  __sbitmap_queue_get_batch() is not exported.
++
++	  If unsure, say N.
++
+ config PRANDOM_KUNIT_TEST
+ 	tristate "KUnit test for prandom" if !KUNIT_ALL_TESTS
+ 	depends on KUNIT
+diff --git a/lib/tests/Makefile b/lib/tests/Makefile
+index df0537e..294b219 100644
+--- a/lib/tests/Makefile
++++ b/lib/tests/Makefile
+@@ -47,6 +47,7 @@ obj-$(CONFIG_PRANDOM_KUNIT_TEST) += random32_kunit.o
+ obj-$(CONFIG_PRINTF_KUNIT_TEST) += printf_kunit.o
+ obj-$(CONFIG_RANDSTRUCT_KUNIT_TEST) += randstruct_kunit.o
+ obj-$(CONFIG_SCANF_KUNIT_TEST) += scanf_kunit.o
++obj-$(CONFIG_SBITMAP_KUNIT_TEST) += sbitmap_kunit.o
+ obj-$(CONFIG_SEQ_BUF_KUNIT_TEST) += seq_buf_kunit.o
+ obj-$(CONFIG_SLUB_KUNIT_TEST) += slub_kunit.o
+ obj-$(CONFIG_TEST_SORT) += test_sort.o
+diff --git a/lib/tests/sbitmap_kunit.c b/lib/tests/sbitmap_kunit.c
+new file mode 100644
+index 0000000..8f338aa
+--- /dev/null
++++ b/lib/tests/sbitmap_kunit.c
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Test cases for sbitmap queue allocation.
++ */
++
++#include <kunit/test.h>
++#include <linux/log2.h>
++#include <linux/numa.h>
++#include <linux/sbitmap.h>
++#include <linux/slab.h>
++
++static void sbitmap_get_batch_depth1_last_bit(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	unsigned int offset = 0xdead;
++
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, 1, -1, false,
++						      GFP_KERNEL, NUMA_NO_NODE), 0);
++	KUNIT_EXPECT_EQ(test, __sbitmap_queue_get_batch(&sbq, 1, &offset), 1UL);
++	KUNIT_EXPECT_EQ(test, offset, 0U);
++	sbitmap_queue_free(&sbq);
++}
++
++static void sbitmap_get_batch_last_bit_full_word(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	unsigned int offset;
++
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, BITS_PER_LONG,
++						      ilog2(BITS_PER_LONG), false, GFP_KERNEL,
++				NUMA_NO_NODE), 0);
++	/* Only the last bit of the word is free. */
++	sbq.sb.map[0].word = (1UL << (BITS_PER_LONG - 1)) - 1;
++	KUNIT_EXPECT_EQ(test, __sbitmap_queue_get_batch(&sbq, 1, &offset), 1UL);
++	KUNIT_EXPECT_EQ(test, offset, (unsigned int)(BITS_PER_LONG - 1));
++	sbitmap_queue_free(&sbq);
++}
++
++static void sbitmap_get_batch_last_bit_each_word(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	unsigned int offset;
++
++	/* depth=8, shift=2: only bits 3 and 7 are free. */
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, 8, 2, false,
++						      GFP_KERNEL, NUMA_NO_NODE), 0);
++	sbq.sb.map[0].word = 0x77;
++	sbq.sb.map[1].word = 0x77;
++	KUNIT_EXPECT_EQ(test, __sbitmap_queue_get_batch(&sbq, 1, &offset), 1UL);
++	KUNIT_EXPECT_TRUE(test, offset == 3 || offset == 7);
++	sbitmap_queue_free(&sbq);
++}
++
++static void sbitmap_get_batch_full_word(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	unsigned int offset;
++
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, BITS_PER_LONG,
++						      ilog2(BITS_PER_LONG), false, GFP_KERNEL,
++				NUMA_NO_NODE), 0);
++	KUNIT_EXPECT_EQ(test,
++			__sbitmap_queue_get_batch(&sbq, BITS_PER_LONG, &offset),
++			~0UL);
++	KUNIT_EXPECT_EQ(test, offset, 0U);
++	sbitmap_queue_free(&sbq);
++}
++
++static void sbitmap_get_batch_invalid_nr_tags(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	unsigned int offset;
++
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, BITS_PER_LONG,
++						      ilog2(BITS_PER_LONG), false, GFP_KERNEL,
++				NUMA_NO_NODE), 0);
++	KUNIT_EXPECT_EQ(test, __sbitmap_queue_get_batch(&sbq, 0, &offset), 0UL);
++	KUNIT_EXPECT_EQ(test, __sbitmap_queue_get_batch(&sbq, -1, &offset), 0UL);
++	KUNIT_EXPECT_EQ(test,
++			__sbitmap_queue_get_batch(&sbq, BITS_PER_LONG + 1,
++						  &offset),
++			0UL);
++	sbitmap_queue_free(&sbq);
++}
++
++static void sbitmap_get_shallow_uneven_words(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	int n = 0, nr;
++
++	/* depth=7, shift=2 (word depths 4, 3), shallow_depth=4. */
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, 7, 2, false,
++						      GFP_KERNEL, NUMA_NO_NODE), 0);
++	sbitmap_queue_min_shallow_depth(&sbq, 4);
++	while ((nr = sbitmap_queue_get_shallow(&sbq, 4)) >= 0 && n < 16)
++		n++;
++	KUNIT_EXPECT_EQ(test, n, 4);
++	sbitmap_queue_free(&sbq);
++}
++
++#if BITS_PER_LONG == 64
++static void sbitmap_get_shallow_uneven_words_large(struct kunit *test)
++{
++	struct sbitmap_queue sbq;
++	int n = 0, nr;
++
++	/* depth=100, shift=6 (word depths 64, 36), shallow_depth=10. */
++	KUNIT_ASSERT_EQ(test, sbitmap_queue_init_node(&sbq, 100, 6, false,
++						      GFP_KERNEL, NUMA_NO_NODE), 0);
++	sbitmap_queue_min_shallow_depth(&sbq, 10);
++	while ((nr = sbitmap_queue_get_shallow(&sbq, 10)) >= 0 && n < 32)
++		n++;
++	KUNIT_EXPECT_EQ(test, n, 10);
++	sbitmap_queue_free(&sbq);
++}
++#endif
++
++static struct kunit_case sbitmap_kunit_test_cases[] = {
++	KUNIT_CASE(sbitmap_get_batch_depth1_last_bit),
++	KUNIT_CASE(sbitmap_get_batch_last_bit_full_word),
++	KUNIT_CASE(sbitmap_get_batch_last_bit_each_word),
++	KUNIT_CASE(sbitmap_get_batch_full_word),
++	KUNIT_CASE(sbitmap_get_batch_invalid_nr_tags),
++	KUNIT_CASE(sbitmap_get_shallow_uneven_words),
++#if BITS_PER_LONG == 64
++	KUNIT_CASE(sbitmap_get_shallow_uneven_words_large),
++#endif
++	{}
++};
++
++static struct kunit_suite sbitmap_kunit_test_suite = {
++	.name = "sbitmap",
++	.test_cases = sbitmap_kunit_test_cases,
++};
++
++kunit_test_suite(sbitmap_kunit_test_suite);
++
++MODULE_DESCRIPTION("Test cases for sbitmap queue allocation");
++MODULE_LICENSE("GPL");
+==================== EMAIL 2/2 END ======================
