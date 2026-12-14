@@ -464,6 +464,14 @@ case "$KPROOF_DRIVER" in
         # the one this repro needs -- can survive olddefconfig. If
         # signed-integer-overflow itself probed bad, the assert below
         # still fails loud.
+        # BROKEN (run 49256281678): every flag passes even the
+        # -Werror probe, yet the symbol still drops -- because
+        # CONFIG_BROKEN is promptless in this tree (init/Kconfig:26,
+        # bare bool): Kconfig ignores user =y for promptless symbols,
+        # so the BROKEN dep can never be satisfied by configuration
+        # (upstream's "keep integer-overflow out of CI" gate). Delete
+        # the dep line in this CI clone only; the sanitizer flags
+        # themselves are probed above and asserted below.
         for flag in \
             "-fsanitize-undefined-ignore-overflow-pattern=all" \
             "-fsanitize=signed-integer-overflow" \
@@ -477,6 +485,7 @@ case "$KPROOF_DRIVER" in
                 sed -i "\|$key|d" lib/Kconfig.ubsan scripts/Makefile.ubsan
             fi
         done
+        sed -i '/depends on BROKEN/d' lib/Kconfig.ubsan
         scripts/config --file "$CONFIG" \
             -e USB \
             -e USB_PCI \
@@ -489,7 +498,7 @@ case "$KPROOF_DRIVER" in
             -d UBSAN_TRAP \
             -d USB_EHCI_ROOT_HUB_TT
         LLVM_ARGS="LLVM=1"
-        ASSERT_SYMBOLS="CONFIG_USB CONFIG_USB_PCI CONFIG_USB_EHCI_HCD CONFIG_USB_EHCI_PCI CONFIG_UBSAN CONFIG_UBSAN_SHIFT CONFIG_UBSAN_INTEGER_WRAP CONFIG_BROKEN"
+        ASSERT_SYMBOLS="CONFIG_USB CONFIG_USB_PCI CONFIG_USB_EHCI_HCD CONFIG_USB_EHCI_PCI CONFIG_UBSAN CONFIG_UBSAN_SHIFT CONFIG_UBSAN_INTEGER_WRAP"
         ;;
 esac
 
@@ -504,6 +513,10 @@ make $LLVM_ARGS O="$BUILD_DIR" olddefconfig
 # defconfig base, this assert fails loud in CI -- that is intended:
 # do not weaken it to =m.
 COMMON_ASSERT="CONFIG_PCI CONFIG_DEVTMPFS CONFIG_BLK_DEV_INITRD CONFIG_RD_GZIP CONFIG_SERIAL_8250 CONFIG_SERIAL_8250_CONSOLE CONFIG_BINFMT_SCRIPT CONFIG_DEBUG_INFO_NONE"
+if [ "$KPROOF_DRIVER" = ehci ]; then
+    echo "EHCI_DEBUG post-olddefconfig UBSAN lines:"
+    grep -E "UBSAN" "$CONFIG" || true
+fi
 for sym in $COMMON_ASSERT $ASSERT_SYMBOLS; do
     if ! grep -q "^${sym}=y$" "$CONFIG"; then
         echo "::error::$sym missing or not =y in $CONFIG after olddefconfig (KPROOF_DRIVER=$KPROOF_DRIVER)"
