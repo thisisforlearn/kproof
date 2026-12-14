@@ -1,0 +1,72 @@
+To: Yury Norov <yury.norov@gmail.com>
+Cc: Rasmus Villemoes <linux@rasmusvillemoes.dk>,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH] lib/bitmap: avoid wild memset in __bitmap_shift_right for oversized shifts
+
+__bitmap_shift_right() sets lim = BITS_TO_LONGS(nbits) and
+off = shift / BITS_PER_LONG, copies words while off + k < lim,
+then memsets the top off words at &dst[lim - off].
+
+For off > lim the copy loop never runs and lim - off underflows
+(unsigned int) to a huge index. On 64-bit longs, nbits=64 and
+shift=128 give lim=1 and off=2, so the memset writes 16 bytes
+at dst[4294967295]. More generally any shift with off > lim,
+including shift >= BITS_PER_LONG with nbits=0, memsets far
+outside dst. off == lim happens to zero the whole bitmap
+correctly, which masks the overflow for shifts just at nbits
+on word-aligned sizes.
+
+Callers do not save this: the bitmap_shift_right() wrapper
+passes shift unclamped to __bitmap_shift_right() on the
+non-small path, and cpumask_shift_right() likewise passes its
+shift through unchecked. Some callers guard their own shift,
+but the exported function itself must not turn a logical shift
+by at least nbits into a wild memset. That shift is well
+defined by the API contract (*dst = *src >> n, with zeros fed
+into the vacated most-significant positions): every valid
+source bit is shifted out, so the result is all zero.
+
+Guard in __bitmap_shift_right() itself, before the copy loop:
+if shift >= nbits, bitmap_zero() dst and return. For the
+remaining cases shift < nbits (and nbits > 0), so
+off <= lim - 1 and lim - off cannot underflow. nbits=0 also
+takes the guard and zeroes zero bytes, preserving the
+existing zero-size behaviour exercised by test_zero_nbits().
+
+Testing: KUnit repro in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/49250068936;
+harness-side bitmap_shift KUnit suite lives in the kproof
+repo, not in this patch; nbits=64, shift=128): baseline
+panics mid-case after "# Subtest: bitmap_shift":
+"BUG: unable to handle page fault for address: ff79ea5300233e38"
+with "RIP: 0010:memset+0xf/0x30" and CR2: ff79ea5300233e38
+in bitmap_shift_right_oversized, ending "Kernel panic -
+not syncing: Fatal exception"; with this patch:
+"ok 1 bitmap_shift_right_oversized",
+"ok 2 bitmap_shift_right_normal" and
+"# bitmap_shift: pass:2 fail:0 skip:0 total:2".
+checkpatch --strict: 0 errors; git apply --check clean.
+Harness: https://github.com/thisisforlearn/kproof
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ lib/bitmap.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/lib/bitmap.c b/lib/bitmap.c
+index d1cb8a5..cd59554 100644
+--- a/lib/bitmap.c
++++ b/lib/bitmap.c
+@@ -96,6 +96,12 @@ void __bitmap_shift_right(unsigned long *dst, const unsigned long *src,
+ 	unsigned k, lim = BITS_TO_LONGS(nbits);
+ 	unsigned off = shift/BITS_PER_LONG, rem = shift % BITS_PER_LONG;
+ 	unsigned long mask = BITMAP_LAST_WORD_MASK(nbits);
++
++	if (shift >= nbits) {
++		bitmap_zero(dst, nbits);
++		return;
++	}
++
+ 	for (k = 0; off + k < lim; ++k) {
+ 		unsigned long upper, lower;
+ 

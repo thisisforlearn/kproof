@@ -1,0 +1,86 @@
+To: Andrew Morton <akpm@linux-foundation.org>
+Cc: linux-kernel@vger.kernel.org
+Subject: [PATCH] lib/reed_solomon: reject non-coprime prim in init_rs_gfp
+
+codec_init() computes rs->iprim, the prim-th root of 1 in index
+form used by the decoder, by searching for the first iprim of
+the form 1 + k * nn, nn = (1 << symsize) - 1, that prim divides.
+That value exists if and only if gcd(prim, nn) == 1: it is the
+multiple that makes iprim / prim the inverse of prim modulo nn,
+i.e. it requires the prim-th power of the generator element to
+remain primitive.
+
+For gcd(prim, nn) > 1 no term of the search is ever
+divisible by prim: every step adds a multiple of
+gcd(prim, nn), so iprim stays congruent to 1 modulo that
+gcd. Example: init_rs_gfp(8, 0x11d, 0, 5, 2, GFP_KERNEL)
+passes the existing range checks (nn = 255) and iprim % 5
+stays 1. The loop then only terminates when iprim
+overflows signed int -- undefined behavior -- after
+roughly 2^31 / nn iterations under rslistlock, and yields
+a garbage iprim from which codec_init() builds a bogus
+codec instead of failing. For other parameter values the
+spin before the overflow can be far longer.
+
+Reject such prim values in the existing sanity checks of
+init_rs_internal(), before allocating or taking rslistlock,
+returning NULL like the adjacent checks. This covers both
+init_rs_gfp() and init_rs_non_canonical(), which funnel through
+init_rs_internal().
+
+No in-tree caller is affected: dm-verity-fec, cafe_nand,
+diskonchip and ram_core (pstore) all pass prim = 1, as does the
+librs.rst example, and test_rslib's non-unit case (symsize 8,
+prim 11) has gcd(11, 255) == 1.
+
+Testing: reproduced in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/49250068936):
+baseline: the coprime case passes, but the non-coprime case
+returns a bogus non-NULL codec -- the search terminates only
+when iprim wraps via signed overflow (UB), yielding a garbage
+iprim from which codec_init() builds the bogus codec:
+    ok 1 rslib_prim_coprime_ok
+    # rslib_prim_hang_rejected: EXPECTATION FAILED at
+    lib/reed_solomon/rslib_prim_kunit.c:73
+    Expected worker->rs == ((void *)0), but
+        worker->rs == ff3eba1bc129f1c0
+    not ok 2 rslib_prim_hang_rejected
+    # rslib_prim: pass:1 fail:1 skip:0 total:2
+patched KTAP all-ok:
+    ok 1 rslib_prim_coprime_ok
+    ok 2 rslib_prim_hang_rejected
+    # rslib_prim: pass:2 fail:0 skip:0 total:2
+    ok 1 rslib_prim
+checkpatch --strict: 0 errors; git apply --check clean.
+Harness: https://github.com/thisisforlearn/kproof
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ lib/reed_solomon/reed_solomon.c |    7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/lib/reed_solomon/reed_solomon.c b/lib/reed_solomon/reed_solomon.c
+index fe84c6a..9addd7c 100644
+--- a/lib/reed_solomon/reed_solomon.c
++++ b/lib/reed_solomon/reed_solomon.c
+@@ -30,6 +30,7 @@
+  * call the second stage directly.
+  */
+ #include <linux/errno.h>
++#include <linux/gcd.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -225,6 +226,12 @@ static struct rs_control *init_rs_internal(int symsize, int gfpoly,
+ 		return NULL;
+ 	if (prim <= 0 || prim >= (1<<symsize))
+ 		return NULL;
++	/*
++	 * prim must be coprime with nn: codec_init() searches for a
++	 * multiple of prim of the form 1 + k*nn, which exists only then.
++	 */
++	if (gcd(prim, (1 << symsize) - 1) != 1)
++		return NULL;
+ 	if (nroots < 0 || nroots >= (1<<symsize))
+ 		return NULL;
+ 
