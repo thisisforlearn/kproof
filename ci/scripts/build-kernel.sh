@@ -103,8 +103,9 @@ if [ -n "${PATCH_FILES//[[:space:]]/}" ]; then
     unset patch_file patch
 fi
 
+LLVM_ARGS=""
 mkdir -p "$BUILD_DIR"
-make O="$BUILD_DIR" defconfig
+make $LLVM_ARGS O="$BUILD_DIR" defconfig
 
 CONFIG="$BUILD_DIR/.config"
 # Built-in config so the guest needs no module loading for the test path
@@ -442,6 +443,13 @@ case "$KPROOF_DRIVER" in
         # (the INT_MIN negation; see the chain comment above). BROKEN
         # is the INTEGER_WRAP dependency gate in this tree, forced
         # and asserted only as proof the gate survived olddefconfig.
+        # LLVM=1 (clang): UBSAN_INTEGER_WRAP's cc-option deps include
+        # -fsanitize=implicit-{signed,unsigned}-integer-truncation
+        # and -fsanitize-undefined-ignore-overflow-pattern=all, which
+        # GCC does not accept; with GCC olddefconfig silently drops
+        # UBSAN_INTEGER_WRAP (run 49246629841 assert failure). Clang
+        # satisfies them. Applied to every make below (defconfig is
+        # already done; olddefconfig evaluates cc-option).
         scripts/config --file "$CONFIG" \
             -e USB \
             -e USB_PCI \
@@ -453,11 +461,12 @@ case "$KPROOF_DRIVER" in
             -e UBSAN_INTEGER_WRAP \
             -d UBSAN_TRAP \
             -d USB_EHCI_ROOT_HUB_TT
+        LLVM_ARGS="LLVM=1"
         ASSERT_SYMBOLS="CONFIG_USB CONFIG_USB_PCI CONFIG_USB_EHCI_HCD CONFIG_USB_EHCI_PCI CONFIG_UBSAN CONFIG_UBSAN_SHIFT CONFIG_UBSAN_INTEGER_WRAP CONFIG_BROKEN"
         ;;
 esac
 
-make O="$BUILD_DIR" olddefconfig
+make $LLVM_ARGS O="$BUILD_DIR" olddefconfig
 
 # The tweaks above must survive olddefconfig. Exact `=y` only (never
 # y-or-m): the guest loads no modules, so `=m` for any of these would
@@ -478,8 +487,8 @@ done
 # bzImage only (audit M2): no module target and no module installation --
 # packing every defconfig module into an initramfs whose guest never
 # loads one only wastes build time, artifact size, and guest RAM.
-make O="$BUILD_DIR" -j"$JOBS" bzImage
+make $LLVM_ARGS O="$BUILD_DIR" -j"$JOBS" bzImage
 
-KVER=$(make -s O="$BUILD_DIR" kernelrelease)
+KVER=$(make $LLVM_ARGS -s O="$BUILD_DIR" kernelrelease)
 
 echo "Built $BUILD_DIR/arch/x86/boot/bzImage (kernelrelease $KVER) for KPROOF_DRIVER=$KPROOF_DRIVER"

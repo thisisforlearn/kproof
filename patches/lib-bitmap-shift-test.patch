@@ -14,7 +14,10 @@ lib/tests/ mirroring the sbitmap KUnit wiring (Kconfig.debug
 plus lib/tests/Makefile). nbits/shift reach the code through a
 noinline helper: bitmap_shift_right() is __always_inline with a
 small_const_nbits() fast path, so a compile-time-constant nbits
-would never call __bitmap_shift_right().
+would never call __bitmap_shift_right(). The oversized case
+also routes nbits/shift through volatile locals, defeating
+IPA constant-propagation clones of the helper that would
+specialize nbits=64 back into the small-const path.
 
 On unfixed code the oversized case faults in the wild memset
 in __bitmap_shift_right() and panics mid-case, before any KTAP
@@ -61,7 +64,7 @@ new file mode 100644
 index 0000000..4dc7b2c
 --- /dev/null
 +++ b/lib/tests/bitmap_shift_kunit.c
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,83 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * KUnit tests for oversized bitmap_shift_right() shifts.
@@ -90,8 +93,10 @@ index 0000000..4dc7b2c
 +{
 +	DECLARE_BITMAP(src, 128);
 +	DECLARE_BITMAP(dst, 128);
-+	unsigned int nbits = 64;
-+	unsigned int shift = 128;
++	volatile unsigned int vnbits = 64;
++	volatile unsigned int vshift = 128;
++	unsigned int nbits = vnbits;
++	unsigned int shift = vshift;
 +
 +	bitmap_fill(src, nbits);
 +	bitmap_fill(dst, nbits);
