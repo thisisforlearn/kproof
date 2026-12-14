@@ -494,6 +494,14 @@ case "$KPROOF_DRIVER" in
         # reports it; other INTEGER_WRAP reports are boot noise the
         # checker scopes out by file:line.
         sed -i '/ignore-overflow-pattern/d' scripts/Makefile.ubsan
+        # -O0 for ehci-hcd.o (run 49298503845): even with the pattern
+        # flag gone, clang -O2 folds `-portnum` into the subsequent
+        # range checks and drops the negation sanitizer check
+        # (baseline store reached, rc=1, zero reports; unrelated
+        # TUs report fine). At -O0 the negation is materialized with
+        # its check. CI clone only; companion_store is #included
+        # into ehci-hcd.c (ehci-hcd.c:312).
+        printf '\nCFLAGS_ehci-hcd.o += -O0\n' >> drivers/usb/host/Makefile
         scripts/config --file "$CONFIG" \
             -e USB \
             -e USB_PCI \
