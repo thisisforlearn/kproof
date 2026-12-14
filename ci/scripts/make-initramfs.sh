@@ -28,7 +28,10 @@
 # initramfs means /init simply runs $REPRO_SCRIPT's basename -- there
 # is no /proc/cmdline dispatch in the generated init -- so the plx
 # and gpio-merrifield legs work through this same generic
-# REPRO_SCRIPT mechanism with no extra packing.
+# REPRO_SCRIPT mechanism with no extra packing. The ehci guest
+# driver (REPRO_SCRIPT=repro-ehci.sh, packed as /repro-ehci.sh)
+# likewise needs no binary or image: it locates the EHCI companion
+# attribute in-guest and writes INT_MIN to it (all in-guest).
 # No kernel modules are packed: the build installs no
 # modules into the staging tree and everything is built into the
 # kernel (see build-kernel.sh; the KUnit test CONFIG_SBITMAP_KUNIT_TEST
@@ -60,7 +63,8 @@
 #                     set (selinux leg: "mkdir grep cat wc sync";
 #                     plx_dma leg: "setsid cat ls readlink basename
 #                     dmesg tail"; gpio-merrifield leg: "setsid cat ls
-#                     readlink basename")
+#                     readlink basename"; ehci leg: "setsid cat ls
+#                     basename")
 #   IMAGE_GZ          - optional gzipped filesystem image to pack
 #                     verbatim as /gfs2-image.gz (gfs2 leg: a
 #                     `mkfs.gfs2 -p lock_nolock` image, gzipped in the

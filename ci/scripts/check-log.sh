@@ -215,13 +215,36 @@
 #   expect-rslib-pass (patched): full all-ok rslib_prim KTAP,
 #       no BUG/panic, done.
 #
+#   EHCI companion modes (no <rip_regex> needed; guest driver
+#   repro-ehci.sh, findings5/fix-ehci-harness.md). Shared gates
+#   (identical on both legs): the guest found the companion
+#   attribute (`companion-attr-found path=` -- its ABSENCE, logged
+#   as `companion-attr-absent`, is a harness NO-GO and fails BOTH
+#   modes), the INT_MIN write completed (`companion write attempt
+#   returned rc=`), and the guest printed `done` (UBSAN recover
+#   mode: the baseline UB is a report, not a panic, so the guest
+#   finishes on the baseline too).
+#   expect-ehci-crash (baseline): PASS requires the kernel UBSAN
+#       report for the negation in ehci-sysfs -- the lib/ubsan.c
+#       form `UBSAN: negation-overflow in
+#       drivers/usb/host/ehci-sysfs.c:<line>:<col>` (or the
+#       signed-integer-overflow reason, or the sanitizer
+#       `runtime error:` form for the same file:line). NO UBSAN
+#       report FAILS: the baseline proves nothing without it. The
+#       write rc is NOT the discriminator (baseline wraps to
+#       INT_MIN and returns -ENOENT, also non-zero).
+#   expect-ehci-clean (patched): PASS requires a present, NONZERO
+#       write rc (-EINVAL from the patched store), `done`, and NO
+#       ehci-sysfs UBSAN report (unrelated UBSAN reports are not
+#       vetoed -- the check is scoped to this file/site).
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -235,14 +258,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -505,6 +528,34 @@ gfs2_common_checks() {
     echo "GFS2 evidence: LF_BEFORE=$(sed -n 's/.*LF_BEFORE=\([0-9a-fA-F]*\).*/\1/p' "$LOG" | tail -n 1), LF_AFTER=0009, MOUNT_RO_RC=0"
 }
 
+# --- EHCI companion_store signatures (expect-ehci-crash / clean) -------
+# Baseline signature: the kernel UBSAN report for the INT_MIN
+# negation at ehci-sysfs.c:45 (portnum = -portnum). lib/ubsan.c
+# prints `UBSAN: negation-overflow in <file>:<line>:<col>` followed
+# by `negation of ... cannot be represented...` (ubsan_prologue /
+# __ubsan_handle_negate_overflow); some toolchains/toolchain
+# spellings emit the signed-integer-overflow reason or the generic
+# sanitizer `runtime error:` form. The pattern is ANCHORED to those
+# kernel forms (file:line in the same line) so it can never match
+# the guest's own prose about the expected report, and scoped to
+# ehci-sysfs so unrelated UBSAN noise (UBSAN_INTEGER_WRAP is a
+# whole-kernel sanitizer) never vetoes the patched leg.
+EHCI_UBSAN_RE='UBSAN:[[:space:]]+(negation-overflow|signed-integer-overflow)[[:space:]]+in[[:space:]]+[^[:space:]]*ehci-sysfs\.c:[0-9]+|ehci-sysfs\.c:[0-9]+:[0-9]+:[[:space:]]*runtime error:'
+ehci_write_rc=""
+ehci_common_checks() {
+    if grep -q 'companion-attr-absent' "$LOG"; then
+        fail "HARNESS NO-GO: guest logged 'companion-attr-absent' (no !TDI EHCI companion attribute found -- wrong QEMU EHCI flavor, EHCI/config not probed, or a TDI root-hub-TT flavor suppressed its creation; both ehci legs must FAIL on this, see findings5/fix-ehci-harness.md)"
+    fi
+    grep -q 'KPROOF-REPRO: companion-attr-found path=' "$LOG" || \
+        fail "EHCI guest never found the companion attribute (no 'KPROOF-REPRO: companion-attr-found path=' marker in $LOG -- EHCI device/config setup failure, INCONCLUSIVE -- or NO-GO if companion-attr-absent is present)"
+    ehci_write_rc=$(sed -n 's/.*KPROOF-REPRO: companion write attempt returned rc=\([0-9-]*\).*/\1/p' "$LOG" | tail -n 1)
+    [ -n "$ehci_write_rc" ] || \
+        fail "EHCI guest never completed the INT_MIN write (no 'companion write attempt returned rc=' marker in $LOG -- setup failure, INCONCLUSIVE)"
+    grep -q 'KPROOF-REPRO: done' "$LOG" || \
+        fail "EHCI guest never completed (no 'KPROOF-REPRO: done' marker in $LOG; UBSAN recover mode should let the guest finish on both legs -- a missing done means crash/hang before the write completed)"
+    echo "EHCI evidence: attr=$(sed -n 's/.*KPROOF-REPRO: companion-attr-found path=\([^[:space:]]*\).*/\1/p' "$LOG" | tail -n 1), write rc=$ehci_write_rc"
+}
+
 case "$MODE" in
 expect-crash)
     if [ "$crash_ok" = true ]; then
@@ -753,7 +804,30 @@ expect-rslib-pass)
     [ "$lib_ok_count" -gt 0 ] || fail "no rslib_prim 'ok' line (suite or case) in $LOG; rslib_prim KUnit suite produced no pass result"
     echo "PASS: rslib_prim KUnit suite passed ($lib_ok_count ok line(s), 0 not-ok, KTAP header present, guest finisher completed, no hang/panic)"
     ;;
+expect-ehci-crash)
+    ehci_common_checks
+    # Baseline signature: the UBSAN negation report for ehci-sysfs
+    # (lib/ubsan.c form, see EHCI_UBSAN_RE). The write rc is
+    # expected non-zero here too (baseline wraps INT_MIN and the
+    # range check returns -ENOENT) and is therefore NOT gated on:
+    # absence of the UBSAN report is the failure, whatever the rc.
+    grep -qE "$EHCI_UBSAN_RE" "$LOG" || \
+        fail "baseline: no UBSAN negation-overflow/signed-integer-overflow report for ehci-sysfs in $LOG (the INT_MIN negation did not fire -- CONFIG_UBSAN_INTEGER_WRAP missing, the companion attribute is a TDI flavor with no store path, or the fix leaked in; a no-UBSAN baseline proves nothing)"
+    echo "PASS: EHCI companion_store INT_MIN negation UB reproduced on baseline (companion attr found, INT_MIN write completed rc=$ehci_write_rc, UBSAN negation report for ehci-sysfs, guest done)"
+    ;;
+expect-ehci-clean)
+    ehci_common_checks
+    # Patched kernel: INT_MIN rejected with -EINVAL before the
+    # negation. The write must be present and non-zero, the guest
+    # must finish, and no ehci-sysfs UBSAN report may appear.
+    [ "$ehci_write_rc" -ne 0 ] || \
+        fail "patched leg: companion write rc=0 (INT_MIN write was accepted; the patched store should reject it with -EINVAL -- wrong kernel, or the write never reached companion_store)"
+    if grep -qE "$EHCI_UBSAN_RE" "$LOG"; then
+        fail "patched kernel still executes the INT_MIN negation (UBSAN negation-overflow/signed-integer-overflow report for ehci-sysfs present; see log tail above)"
+    fi
+    echo "PASS: EHCI companion_store rejects INT_MIN on patched kernel (attr found, write rc=$ehci_write_rc nonzero, guest done, no ehci-sysfs UBSAN report)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-crash or expect-clean)"
     ;;
 esac

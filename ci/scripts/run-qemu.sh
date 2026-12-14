@@ -22,10 +22,13 @@
 #   INITRAMFS_IMAGE - path to the initramfs cpio.gz
 #
 # Optional environment:
-#   KPROOF_DRIVER   - matrix driver key (m_can_pci|sbitmap|dw_mmc_pci);
+#   KPROOF_DRIVER   - matrix driver key (m_can_pci|sbitmap|dw_mmc_pci|ehci|...);
 #                     forwarded as kproof_driver= on the kernel cmdline
 #                     when set (the sbitmap guest finisher needs no
-#                     cmdline parameters and ignores the token)
+#                     cmdline parameters and ignores the token). The
+#                     ehci legs additionally get an explicit EHCI PCI
+#                     device (see the qemu_args block below); every
+#                     other leg's device list is unchanged.
 #   KPROOF_BAR      - decimal BAR index (0|2 in the BAR matrix); forwarded
 #                     as kproof_bar=
 #   KPROOF_OFF      - fault offset within the BAR cookie, hex with 0x
@@ -211,6 +214,22 @@ qemu_args=(
     -d "$QEMU_DEBUG_FLAGS"
     -D "$QEMU_DEBUG_LOG"
 )
+
+# EHCI legs only (KPROOF_DRIVER=ehci): add an explicit EHCI PCI
+# controller. The pc machine's integrated PIIX3 function is UHCI-only
+# (no EHCI), so without this the guest would find no EHCI controller
+# and no companion attribute. `usb-ehci` is QEMU's standalone EHCI PCI
+# device (Intel 82801D -- hw/usb/hcd-ehci-pci.c); `ich9-usb-ehci1`
+# (Intel 82801I) would serve identically for the kernel, which binds
+# ehci-pci by PCI EHCI class. Neither ID sets the kernel's has_tt
+# (only Intel CE4100 0x2e70 / a TDI-vendor EHCI do, ehci-pci.c), and
+# the ehci harness kernel disables CONFIG_USB_EHCI_ROOT_HUB_TT, so
+# ehci_is_TDI is 0 and the companion attribute is created either way
+# (findings5/fix-ehci-harness.md). Appended only on this leg, so all
+# other legs' QEMU argv stays byte-identical.
+if [ "${KPROOF_DRIVER:-}" = "ehci" ]; then
+    qemu_args+=(-device usb-ehci)
+fi
 
 echo "Running: $QEMU ${qemu_args[*]}"
 echo "Serial console -> $SERIAL_LOG"

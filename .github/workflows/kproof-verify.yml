@@ -136,7 +136,26 @@ name: kproof kernel verify
 # timeout/finisher path on a single CPU).
 # See findings5/fix-lib-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib} x {baseline, patched} = 16 jobs
+# ehci (driver=ehci; patches/usb-ehci-companion-fix.patch, the
+# INT_MIN reject in companion_store(), drivers/usb/host/ehci-sysfs.c):
+#   baseline (NO patch): the guest writes -2147483648 to the EHCI
+#            controller's companion sysfs attribute; the negation
+#            of INT_MIN is signed-overflow UB (checker mode
+#            expect-ehci-crash: kernel UBSAN negation-overflow
+#            report for ehci-sysfs + attr-found + done; recover
+#            mode, guest still finishes).
+#   patched  (fix patch): the same write is rejected with -EINVAL
+#            before the negation (checker mode expect-ehci-clean:
+#            write rc!=0 + done + no ehci-sysfs UBSAN report).
+# Guest driver: ci/scripts/repro-ehci.sh. Kernel built with
+# USB/USB_PCI/USB_EHCI_HCD/USB_EHCI_PCI=y (ROOT_HUB_TT disabled, so
+# ehci_is_TDI==0 and the companion attr exists) + UBSAN/UBSAN_SHIFT
+# (mirroring gfs2) plus UBSAN_INTEGER_WRAP -- the only signed-
+# overflow sanitizer in this tree. QEMU adds `-device usb-ehci` on
+# these legs only (run-qemu.sh, KPROOF_DRIVER=ehci). See
+# findings5/fix-ehci-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci} x {baseline, patched} = 18 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
@@ -347,6 +366,25 @@ jobs:
             apply_patch: true
             build_apply_patch: "true"
             patch_files: "lib-rslib-prim-fix.patch lib-rslib-prim-test.patch"
+          # driver=ehci, two legs (no test patch exists; the UBSAN
+          # negation report / -EINVAL reject are the proof).
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-ehci-crash
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=usb-ehci-companion-fix.patch alone
+          #             -> expect-ehci-clean
+          # No bar/offset/devhint/rip_re keys (the guest takes only
+          # kproof_driver=ehci, forwarded automatically); run-qemu.sh
+          # adds `-device usb-ehci` when KPROOF_DRIVER=ehci.
+          - driver: ehci
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+          - driver: ehci
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "usb-ehci-companion-fix.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -457,7 +495,9 @@ jobs:
           # the same shape (patched "true" with
           # plx-dma-bar-fix.patch alone); the gpio-merrifield legs
           # follow the same shape (patched "true" with
-          # gpio-merrifield-bar-fix.patch alone). matrix.apply_patch above is
+          # gpio-merrifield-bar-fix.patch alone); the ehci legs follow
+          # the same shape (patched "true" with
+          # usb-ehci-companion-fix.patch alone). matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
           # ordered list build-kernel.sh applies.
@@ -595,6 +635,14 @@ jobs:
             REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-gpio-merrifield.sh" \
             EXTRA_REQUIRED_APPLETS="setsid cat ls readlink basename" \
               bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "ehci" ]; then
+            # Guest driver only (no helper binary, no image: the
+            # trigger is an in-guest sysfs write to the EHCI
+            # companion attribute); applets asserted are exactly
+            # what repro-ehci.sh invokes.
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-ehci.sh" \
+            EXTRA_REQUIRED_APPLETS="setsid cat ls basename" \
+              bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
           fi
@@ -696,6 +744,16 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-bitmap-pass
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-bitmap-crash
+            fi
+          elif [ "$JOB_DRIVER" = "ehci" ]; then
+            # EHCI companion INT_MIN: baseline must report the
+            # UBSAN negation for ehci-sysfs (recover mode, guest
+            # done); patched must reject the write (-EINVAL, rc!=0)
+            # with no ehci-sysfs UBSAN report.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-ehci-clean
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-ehci-crash
             fi
           elif [ "$JOB_DRIVER" = "rslib" ]; then
             # lib/reed_solomon non-coprime prim: baseline reports

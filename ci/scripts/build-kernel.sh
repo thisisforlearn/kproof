@@ -3,21 +3,22 @@
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
 # m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
-# gpio-merrifield, bitmap, rslib; see
+# gpio-merrifield, bitmap, rslib, ehci; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
 # (INO_STATE_CLEARING BUG race, two-leg), plx_dma (fault-on-unbind
 # BAR cookie, two-leg), gpio-merrifield (BAR1 probe readl, two-leg),
-# bitmap (oversized shift_right wild memset, KUnit two-leg) and
-# rslib (non-coprime prim hang, KUnit two-leg);
+# bitmap (oversized shift_right wild memset, KUnit two-leg),
+# rslib (non-coprime prim hang, KUnit two-leg) and
+# ehci (companion_store INT_MIN negation UB, UBSAN two-leg);
 # the earlier generic BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -59,12 +60,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci)" >&2
         exit 1
         ;;
 esac
@@ -248,6 +249,34 @@ CONFIG="$BUILD_DIR/.config"
 #     CONFIG_REED_SOLOMON_TEST / test_rslib.c boot selftest is
 #     deliberately NOT enabled: its module_init runs heavy random
 #     trials and cannot report a hang per-case.
+#   ehci: USB (drivers/usb/Kconfig:44-45, tristate, depends on
+#     USB_ARCH_HAS_HCD def_bool y inside USB_SUPPORT :29-42) forced =y;
+#     USB_PCI (bool, :82-85, depends on PCI, default y) forced =y;
+#     USB_EHCI_HCD (drivers/usb/host/Kconfig:153-155, tristate, depends
+#     on HAS_DMA && HAS_IOMEM) forced =y; USB_EHCI_PCI (tristate,
+#     :209-212, inside `if USB_EHCI_HCD`, depends on USB_PCI, default y)
+#     forced =y -- all four already =y in x86_64_defconfig (:215,219
+#     for USB/USB_EHCI_HCD; USB_PCI/USB_EHCI_PCI via their defaults),
+#     forced anyway so a defconfig drift fails loud here. The PCI glue
+#     (ehci-pci.c) binds any PCI_CLASS_SERIAL_USB_EHCI device, which
+#     is what QEMU's usb-ehci / ich9-usb-ehci1 present (see
+#     run-qemu.sh). USB_EHCI_ROOT_HUB_TT (bool, :175-176, no default)
+#     is DISABLED: with it off, ehci_is_TDI(e) is the constant 0
+#     (ehci.h:687), so create_sysfs_files() always creates the
+#     companion attribute (see findings5/fix-ehci-harness.md for the
+#     has_tt analysis that makes this belt-and-braces, not load-bearing).
+#     UBSAN sub-options MIRROR the gfs2 case (UBSAN + UBSAN_SHIFT,
+#     UBSAN_TRAP disabled = recover mode, verbose report not trap)
+#     and ADD UBSAN_INTEGER_WRAP, forced together with its BROKEN
+#     dependency gate (lib/Kconfig.ubsan:119-125): in this tree the
+#     INT_MIN negation is instrumented ONLY by
+#     -fsanitize=signed-integer-overflow, which scripts/Makefile.ubsan
+#     adds solely under CONFIG_UBSAN_INTEGER_WRAP (:20-27);
+#     -fsanitize=shift (UBSAN_SHIFT) does not instrument a negation,
+#     and there is no CONFIG_UBSAN_SIGNED_OVERFLOW symbol in this
+#     tree (see findings5/fix-ehci-harness.md). CONFIG_BROKEN=y is
+#     asserted only to prove the INTEGER_WRAP gate survived
+#     olddefconfig; no BROKEN-gated driver is enabled by that alone.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -403,6 +432,28 @@ case "$KPROOF_DRIVER" in
             -e REED_SOLOMON \
             -e REED_SOLOMON_PRIM_KUNIT_TEST
         ASSERT_SYMBOLS="CONFIG_KUNIT CONFIG_REED_SOLOMON CONFIG_REED_SOLOMON_PRIM_KUNIT_TEST"
+        ;;
+    ehci)
+        # Built-in only (=y, never =m): the guest loads no modules and
+        # must find the companion attribute on the already-probed PCI
+        # EHCI controller at /sys/bus/pci/devices/<bdf>/companion.
+        # UBSAN mirrors gfs2 (UBSAN + UBSAN_SHIFT, TRAP off) plus
+        # UBSAN_INTEGER_WRAP for -fsanitize=signed-integer-overflow
+        # (the INT_MIN negation; see the chain comment above). BROKEN
+        # is the INTEGER_WRAP dependency gate in this tree, forced
+        # and asserted only as proof the gate survived olddefconfig.
+        scripts/config --file "$CONFIG" \
+            -e USB \
+            -e USB_PCI \
+            -e USB_EHCI_HCD \
+            -e USB_EHCI_PCI \
+            -e UBSAN \
+            -e UBSAN_SHIFT \
+            -e BROKEN \
+            -e UBSAN_INTEGER_WRAP \
+            -d UBSAN_TRAP \
+            -d USB_EHCI_ROOT_HUB_TT
+        ASSERT_SYMBOLS="CONFIG_USB CONFIG_USB_PCI CONFIG_USB_EHCI_HCD CONFIG_USB_EHCI_PCI CONFIG_UBSAN CONFIG_UBSAN_SHIFT CONFIG_UBSAN_INTEGER_WRAP CONFIG_BROKEN"
         ;;
 esac
 

@@ -40,6 +40,8 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `bitmap patched` | `true` | `lib-bitmap-shift-fix.patch lib-bitmap-shift-test.patch` (fix **then** tests) | `expect-bitmap-pass` | Every `bitmap_shift` case `ok`, no `not ok`, no BUG/panic; guest reaches `/init` and finishes |
 | `rslib baseline` | `false` | `lib-rslib-prim-test.patch` (test patch **only**) | `expect-rslib-hang` | `init_rs_gfp(8, 0x11d, 0, 5, 2)` in a kthread spins forever in `codec_init()` under `rslistlock`; the 3 s completion timeout reports `hang detected` + KUnit FAIL, the coprime case is `ok`, and the guest still finishes on the other vCPU (worker leaked) |
 | `rslib patched` | `true` | `lib-rslib-prim-fix.patch lib-rslib-prim-test.patch` (fix **then** tests) | `expect-rslib-pass` | `init_rs_gfp(…prim=5…)` returns `NULL` promptly; every `rslib_prim` case `ok`, no hang line, no panic; guest finishes |
+| `ehci baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-ehci-crash` | Guest writes `-2147483648` to the EHCI controller's `companion` sysfs attribute; negating `INT_MIN` in `companion_store()` is signed-overflow UB: kernel UBSAN `negation-overflow` report for `ehci-sysfs.c`, then `-ENOENT` from the range check; guest still finishes (recover mode) and prints done. **NO-GO if the attr is absent** (`companion-attr-absent` marker; both modes fail) |
+| `ehci patched` | `true` | `usb-ehci-companion-fix.patch` (fix alone) | `expect-ehci-clean` | Same write rejected with `-EINVAL` before the negation: write rc != 0, guest done, no `ehci-sysfs` UBSAN report (unrelated UBSAN reports are not vetoed) |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -110,19 +112,20 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib} × {baseline, patched}` = 16 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`) → upload logs |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci} × {baseline, patched}` = 18 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, ehci legs pack `repro-ehci.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs, `-device usb-ehci` on ehci legs only via `run-qemu.sh`) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`; ehci legs use `expect-ehci-crash`/`expect-ehci-clean`) → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); for `ehci`, `USB` + `USB_PCI` + `USB_EHCI_HCD` + `USB_EHCI_PCI` asserted `=y` (`USB_EHCI_ROOT_HUB_TT` **disabled**, so `ehci_is_TDI` is the constant 0 and the companion attr is always created) plus `UBSAN` + `UBSAN_SHIFT` with `UBSAN_TRAP` disabled (mirroring gfs2) **and** `UBSAN_INTEGER_WRAP` (+ its `BROKEN` gate, asserted) — the only `-fsanitize=signed-integer-overflow` source in this tree; `UBSAN_SHIFT` alone cannot instrument the negation (see **EHCI companion harness** below); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
 | `ci/scripts/repro-gfs2.sh` | GFS2 guest driver `/init` runs on gfs2 legs: 240 s watchdog, gunzips `/gfs2-image.gz`, creates a 120-file exhash dir, runs `/gfs2_patch_leaf` (static C helper, `ci/guest/gfs2_patch_leaf.c`) to locate the `f000` leaf, verify `lf_depth == 8` and patch one byte to 9, mounts ro and runs `timeout 20 ls -f /mnt/d`; done marker only if Phases A+B passed and ls returned (see **GFS2 lf_depth harness** below) |
-| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior). On the jffs2 leg `$REPRO_BINARY` is the compiled `ci/repro/jffs2-repro.c` packed as `/jffs2-repro` (`REPRO_BINARY_DEST=jffs2-repro`). On the plx_dma leg only `$REPRO_SCRIPT` is set (`repro-plx.sh` → `/repro-plx.sh`, no binary/image — the generic mechanism is the whole packing story; `/init` dispatches on the packed script name, not on `/proc/cmdline`). On the gpio-merrifield leg likewise only `$REPRO_SCRIPT` is set (`repro-gpio-merrifield.sh` → `/repro-gpio-merrifield.sh`, no binary/image) |
+| `ci/scripts/make-initramfs.sh` | packs busybox + the guest driver (`$REPRO_SCRIPT` under its basename, run by `/init`; default `/repro-sbitmap-kunit.sh`) into `initramfs.cpio.gz` (no kernel modules; the KUnit test is built into the kernel) and asserts the busybox applets the guest actually uses exist (default `sh mount sleep poweroff printf`, plus `$EXTRA_REQUIRED_APPLETS`). On the selinux leg it also packs `$REPRO_BINARY` as `/$REPRO_BINARY_DEST` (default `/selinux_trigger`; must be static, ldd-checked). On the gfs2 leg `$IMAGE_GZ` is packed verbatim as `/gfs2-image.gz` (plain data, no static check; unset packs nothing, unchanged behavior). On the jffs2 leg `$REPRO_BINARY` is the compiled `ci/repro/jffs2-repro.c` packed as `/jffs2-repro` (`REPRO_BINARY_DEST=jffs2-repro`). On the plx_dma leg only `$REPRO_SCRIPT` is set (`repro-plx.sh` → `/repro-plx.sh`, no binary/image — the generic mechanism is the whole packing story; `/init` dispatches on the packed script name, not on `/proc/cmdline`). On the gpio-merrifield leg likewise only `$REPRO_SCRIPT` is set (`repro-gpio-merrifield.sh` → `/repro-gpio-merrifield.sh`, no binary/image). On the ehci leg likewise only `$REPRO_SCRIPT` is set (`repro-ehci.sh` → `/repro-ehci.sh`, no binary/image) |
 | `ci/scripts/repro-jffs2.sh` | JFFS2 guest driver `/init` runs on jffs2 legs: 480 s watchdog, mounts proc/sys/devtmpfs, preflights the block2mtd sysfs parameter + applets, runs `/jffs2-repro` under `setsid` ×8 iterations, group-kills (SIGKILL) each after 20 s, tears down leftover mount/loop state between iterations, done marker only if all iterations completed (see **JFFS2 CLEARING harness** below) |
 | `ci/repro/jffs2-repro.c` | vendored syzbot C reproducer (ReproC `x=16cb5e6d580000`, extid `40179a6b1f86287d2848`): self-builds a 384 KiB jffs2 image (ino 2 with 50 frags + oversized symlink), binds loop→block2mtd (erase 65536), mounts at `/tmp/jffs2_mnt`, races 10 dentry readers vs 10 `open_by_handle_at` readers + 2 writers + GC kicker for 20 s (optional HW-breakpoint delay on `jffs2_kill_fragtree`, degrades gracefully) |
 | `ci/scripts/repro-plx.sh` | PLX DMA guest driver `/init` runs on plx_dma legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `plx_dma` driver + `setsid`, scans for an INTx-capable I/O-BAR0 device (`ne2k` devhint tiers, same as `repro-bar-bind.sh`), logs the target marker with `expected_cr2` = port+0x10000+0x238, unbinds the native driver, sets `driver_override=plx_dma`, binds from a `setsid` child. Patched (bind rc != 0): logs `patched-bind-rejected`, skips the unbind trigger, prints done. Baseline (bind rc == 0): triggers the fault with a root sysfs unbind from a `setsid` child — the guest panics mid-unbind and never reaches done (see **PLX DMA fault-on-unbind harness** below) |
 | `ci/scripts/repro-gpio-merrifield.sh` | Merrifield GPIO guest driver `/init` runs on gpio-merrifield legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `gpio-merrifield` driver + `setsid`, scans for an I/O-BAR1 device preferring piix3-ide (`8086:7010`, BAR1 = primary IDE cmd port 0x1f0; no INTx requirement — `pci_alloc_irq_vectors` is after the fault), logs the target marker with `expected_cr2` = port+0x10000+0x00, unbinds the native driver, sets `driver_override=gpio-merrifield`, binds from a `setsid` child. Baseline: the probe's first BAR1 `readl` faults and panics the guest mid-bind (no done). Patched (bind rc != 0): prints done (see **gpio-merrifield BAR1 probe harness** below) |
-| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
+| `ci/scripts/repro-ehci.sh` | EHCI guest driver `/init` runs on ehci legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `ehci-pci` driver + `setsid`, locates the `companion` attribute (primary: `/sys/bus/pci/devices/<bdf>/companion`; absent → `companion-attr-absent` marker, **no done**, poweroff — a harness NO-GO both checker modes fail on), logs `companion-attr-found path=…` + the current value, writes `-2147483648` from a `setsid` child, logs `companion write attempt returned rc=…`, re-reads the attr, prints done (see **EHCI companion INT_MIN harness** below) |
+| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=` (plus `-device usb-ehci` **only** when `KPROOF_DRIVER=ehci`, appended after the shared argv so other legs are unchanged), `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang\|expect-ehci-crash\|expect-ehci-clean>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below), and the EHCI `expect-ehci-crash`/`expect-ehci-clean` gates (see **EHCI companion INT_MIN harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -859,6 +862,113 @@ bash ci/scripts/check-log.sh serial.log expect-bitmap-crash
 # ... then check with expect-bitmap-pass. rslib likewise with
 # KPROOF_DRIVER=rslib and expect-rslib-hang / expect-rslib-pass.
 ```
+
+## EHCI companion INT_MIN harness
+
+Proof for `patches/usb-ehci-companion-fix.patch` (reject `INT_MIN`
+with `-EINVAL` in `companion_store()` before the negation;
+`drivers/usb/host/ehci-sysfs.c:42-45`; patch record
+`findings5/fix-ehci-patch.md`, harness record
+`findings5/fix-ehci-harness.md`). Note the file: the store lives in
+`ehci-sysfs.c` (both files are `#include`d into `ehci-hcd.c`).
+
+**`!TDI` companion attribute — GO.** `create_sysfs_files()`
+(`ehci-sysfs.c:143-157`, called from `ehci_run`, `ehci-hcd.c:677`)
+creates `companion` on `ehci_to_hcd(ehci)->self.controller` only
+when `!ehci_is_TDI(ehci)`. Two independent facts make that true for
+every stock QEMU EHCI on this harness kernel: (1) the harness
+**disables** `CONFIG_USB_EHCI_ROOT_HUB_TT`, making `ehci_is_TDI(e)`
+the constant `0` (`ehci.h:687`); (2) even with it enabled,
+`ehci_is_TDI(e)` is `hcd->has_tt` (`ehci.h:683`), and the PCI glue
+sets `has_tt = 1` only for Intel CE4100 (`0x2e70`) and a TDI-vendor
+EHCI (`ehci-pci.c:145,149`) — QEMU's `usb-ehci` (Intel 82801D) and
+`ich9-usb-ehci1/2` (Intel 82801I) are neither. The pc machine's
+integrated PIIX3 function is UHCI-only, so `run-qemu.sh` adds
+`-device usb-ehci` on ehci legs only (all other legs' argv is
+unchanged).
+
+**Sysfs path (traced):** `hcd->self.controller` is the PCI device
+(`drivers/usb/core/hcd.c:2600`, set at `usb_create_hcd` from the
+PCI probe), so the attribute is
+`/sys/bus/pci/devices/<bdf>/companion` (symlink to
+`/sys/devices/pciXXXX:XX/<bdf>/companion`) — **not** under the
+root-hub `usbN` device. The guest searches the PCI devices first
+and logs the chosen path; it also falls back to scanning other
+`/sys` locations diagnostically.
+
+**Guest protocol (`ci/scripts/repro-ehci.sh`, watchdog 180 s,
+markers `KPROOF-REPRO:`; identical on both legs):** parameters from
+`/proc/cmdline` (`kproof_driver=ehci` only — no bar/off/devhint);
+preflight `/sys/bus/pci/drivers/ehci-pci` (built-in) + `setsid`;
+locate the attribute, log `companion-attr-found path=…`, read and
+log the current value; write `-2147483648` from a `setsid` child and
+log `companion write attempt returned rc=…`; re-read, log
+`still alive …`, print `done`. If the attribute is **absent** the
+guest logs `companion-attr-absent` (+ a PCI inventory), powers off
+**without `done`** — a harness NO-GO that fails both checker modes
+loudly, never a silent pass.
+
+**Return codes do not discriminate:** baseline negates `INT_MIN`
+(wrap → `INT_MIN`) and returns `-ENOENT`; patched returns
+`-EINVAL` before the negation. Both writes fail, so busybox sees a
+generic non-zero rc on both legs. The discriminator is the UBSAN
+report: **baseline must show it, patched must not.**
+
+**Kernel config (asserted `=y`):** `USB`, `USB_PCI`,
+`USB_EHCI_HCD`, `USB_EHCI_PCI`; `USB_EHCI_ROOT_HUB_TT` disabled;
+`UBSAN` + `UBSAN_SHIFT` with `UBSAN_TRAP` disabled (recover mode,
+mirroring gfs2) **plus `UBSAN_INTEGER_WRAP`** (with its `BROKEN`
+gate forced/asserted). ⚠ This addition is load-bearing and is a
+documented deviation from a literal "mirror gfs2 exactly": in this
+tree `CONFIG_UBSAN_SIGNED_OVERFLOW` (named in the hunt/patch
+reports) **does not exist**, and `-fsanitize=shift` does not
+instrument a negation — `scripts/Makefile.ubsan:20-27` adds
+`-fsanitize=signed-integer-overflow` only under
+`CONFIG_UBSAN_INTEGER_WRAP`. Without it the baseline leg can never
+produce the signature and this harness is NO-GO at the detector,
+not the device. Whole-kernel integer-wrap instrumentation may log
+unrelated reports; the checker is scoped to `ehci-sysfs` so they
+cannot veto the patched leg (see the harness record for risks).
+
+**Checker rules (`check-log.sh`):** shared gates on both legs —
+no `companion-attr-absent` (explicit NO-GO failure), a
+`companion-attr-found path=` marker, a `companion write attempt
+returned rc=` line, and `KPROOF-REPRO: done`.
+
+- **`expect-ehci-crash` (baseline) PASS:** the kernel UBSAN form
+  `UBSAN: negation-overflow in …/ehci-sysfs.c:<line>:<col>`
+  (`lib/ubsan.c` prologue + negate handler; the
+  `signed-integer-overflow` reason and the sanitizer
+  `runtime error:` form for the same file:line are also accepted —
+  the pattern is anchored so the guest's own prose cannot match).
+  No such report **fails** (a no-UBSAN baseline proves nothing).
+- **`expect-ehci-clean` (patched) PASS:** write rc present and
+  **nonzero**, `done`, and **no** `ehci-sysfs` UBSAN report.
+
+Manual local run (ehci legs, Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=ehci
+# baseline leg (no patch; MUST report the UBSAN negation):
+APPLY_PATCH=false PATCH_FILES="" bash ci/scripts/build-kernel.sh
+REPRO_SCRIPT=$PWD/ci/scripts/repro-ehci.sh \
+EXTRA_REQUIRED_APPLETS="setsid cat ls basename" \
+  bash ci/scripts/make-initramfs.sh
+bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-ehci-crash
+# patched leg: APPLY_PATCH=true PATCH_FILES="usb-ehci-companion-fix.patch",
+# ... rebuild, then check with expect-ehci-clean.
+```
+
+**Assumptions to validate on first CI run:** (1) `-device usb-ehci`
+probes as `ehci-pci` on the pc machine and the guest logs
+`companion-attr-found` with a `0000:00:…` PCI path (NO-GO if
+`companion-attr-absent` appears). (2) `CONFIG_UBSAN_INTEGER_WRAP=y`
+survives `olddefconfig` (its `cc-option` gates plus the forced
+`BROKEN` dependency) and the resulting boot noise/time still fits
+the 900 s QEMU timeout under TCG. (3) The kernel prints the
+`lib/ubsan.c` negation form exactly as grepped (first-run logs
+confirm; the accepted alternates cover toolchain spellings).
 
 ## History: generic PCI BAR-bind harness
 
