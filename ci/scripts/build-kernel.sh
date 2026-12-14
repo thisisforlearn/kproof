@@ -3,22 +3,23 @@
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
 # m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
-# gpio-merrifield, bitmap, rslib, ehci; see
+# gpio-merrifield, bitmap, rslib, ehci, clk; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
 # (INO_STATE_CLEARING BUG race, two-leg), plx_dma (fault-on-unbind
 # BAR cookie, two-leg), gpio-merrifield (BAR1 probe readl, two-leg),
 # bitmap (oversized shift_right wild memset, KUnit two-leg),
-# rslib (non-coprime prim hang, KUnit two-leg) and
-# ehci (companion_store INT_MIN negation UB, UBSAN two-leg);
+# rslib (non-coprime prim hang, KUnit two-leg),
+# ehci (companion_store INT_MIN negation UB, UBSAN two-leg) and
+# clk (rate-range rollback, KUnit two-leg);
 # the earlier generic BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -60,12 +61,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk)" >&2
         exit 1
         ;;
 esac
@@ -278,6 +279,18 @@ CONFIG="$BUILD_DIR/.config"
 #     tree (see findings5/fix-ehci-harness.md). CONFIG_BROKEN=y is
 #     asserted only to prove the INTEGER_WRAP gate survived
 #     olddefconfig; no BROKEN-gated driver is enabled by that alone.
+#   clk: COMMON_CLK (menuconfig bool, drivers/clk/Kconfig:21-34;
+#     depends on !HAVE_LEGACY_CLK, selects HAVE_CLK_PREPARE/
+#     HAVE_CLK/RATIONAL) forced =y -- x86_64 defconfig does not
+#     enable it, so it must be forced explicitly. CLK_KUNIT_TEST
+#     (tristate, drivers/clk/Kconfig:560-566, inside
+#     `if COMMON_CLK`) depends on KUNIT and selects DTC; force
+#     KUNIT + CLK_KUNIT_TEST =y too. Built-in is mandatory: the
+#     clk-range-test cases run at boot before /init so their KTAP
+#     reaches the serial log (the OF-dependent cases in the same
+#     clk_test binary skip without CONFIG_OF; clk-range-test does
+#     not need OF). drivers/clk/.kunitconfig likewise sets
+#     CONFIG_COMMON_CLK=y + CONFIG_CLK_KUNIT_TEST=y.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -494,14 +507,14 @@ case "$KPROOF_DRIVER" in
         # reports it; other INTEGER_WRAP reports are boot noise the
         # checker scopes out by file:line.
         sed -i '/ignore-overflow-pattern/d' scripts/Makefile.ubsan
-        # -O0 for ehci-hcd.o (run 49298503845): even with the pattern
-        # flag gone, clang -O2 folds `-portnum` into the subsequent
-        # range checks and drops the negation sanitizer check
-        # (baseline store reached, rc=1, zero reports; unrelated
-        # TUs report fine). At -O0 the negation is materialized with
-        # its check. CI clone only; companion_store is #included
-        # into ehci-hcd.c (ehci-hcd.c:312).
-        printf '\nCFLAGS_ehci-hcd.o += -O0\n' >> drivers/usb/host/Makefile
+        # -O0 experiment reverted (runs 49298503845/49304417291): even
+        # with the pattern flag gone, clang folds `-portnum` into the
+        # range checks and drops the negation sanitizer check, and
+        # -O0 for ehci-hcd.o does not compile (inline asm constraint
+        # 'i' errors in ehci-q.c). The reliable oracle is the errno
+        # the store returns (guest captures write stderr): baseline
+        # wraps INT_MIN and returns -ENOENT, patched rejects with
+        # -EINVAL before the negation (see repro-ehci.sh).
         scripts/config --file "$CONFIG" \
             -e USB \
             -e USB_PCI \
@@ -515,6 +528,22 @@ case "$KPROOF_DRIVER" in
             -d USB_EHCI_ROOT_HUB_TT
         LLVM_ARGS="LLVM=1"
         ASSERT_SYMBOLS="CONFIG_USB CONFIG_USB_PCI CONFIG_USB_EHCI_HCD CONFIG_USB_EHCI_PCI CONFIG_UBSAN CONFIG_UBSAN_SHIFT CONFIG_UBSAN_INTEGER_WRAP"
+        ;;
+    clk)
+        # Built-in only (=y, never =m): the clk-range-test KUnit
+        # cases must run during boot initcalls so KTAP reaches the
+        # serial log before /init (default finisher). COMMON_CLK
+        # gates the whole clk menu (drivers/clk/Kconfig:21-34) and
+        # is not in x86_64 defconfig, so it is forced explicitly;
+        # CLK_KUNIT_TEST (inside `if COMMON_CLK`, :560-566)
+        # depends on KUNIT and selects DTC. See the chain comment
+        # above. OF-dependent cases in clk_test skip without
+        # CONFIG_OF; clk-range-test does not need OF.
+        scripts/config --file "$CONFIG" \
+            -e COMMON_CLK \
+            -e KUNIT \
+            -e CLK_KUNIT_TEST
+        ASSERT_SYMBOLS="CONFIG_COMMON_CLK CONFIG_KUNIT CONFIG_CLK_KUNIT_TEST"
         ;;
 esac
 

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] clk: add KUnit test for clk_set_rate_range() rollback
+
+Add a clk-range-test case for a clk_set_rate_range() call that
+fails the clk_core_check_boundaries() check. The existing
+clk_range_test_multiple_disjoints_range case asserts the -EINVAL
+for a second consumer's disjoint range and then immediately puts
+both clocks, which unlinks the rejected consumer and masks any
+range it left behind.
+
+The new case instead keeps both consumers alive after the
+failure and checks that the rejected range was rolled back: the
+first consumer can still set and round a rate inside its own
+[1000, 2000] range. On unfixed code the rejected [3000, 4000]
+range stays registered, the aggregate boundaries invert to
+[3000, 2000], clk_set_rate(user1, 1500) fails, and
+clk_round_rate(user1, 1500) returns 3000 -- so the case fails.
+With the rollback fix the previous range is intact and the case
+passes.
+
+No new config symbol is needed: CONFIG_CLK_KUNIT_TEST already
+builds drivers/clk/clk_test.c.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/drivers/clk/clk_test.c b/drivers/clk/clk_test.c
+index 0000000..1111111 100644
+--- a/drivers/clk/clk_test.c
++++ b/drivers/clk/clk_test.c
+@@ -1515,6 +1515,44 @@ static void clk_range_test_multiple_disjoints_range(struct kunit *test)
+ 	clk_put(user2);
+ 	clk_put(user1);
+ }
+ 
++/*
++ * Test that a rejected clk_set_rate_range() rolls back the
++ * consumer's range: after a disjoint range fails with -EINVAL,
++ * later rate operations on another consumer of the same core
++ * must not be poisoned by the rejected range.
++ */
++static void clk_range_test_disjoint_rollback(struct kunit *test)
++{
++	struct clk_dummy_context *ctx = test->priv;
++	struct clk_hw *hw = &ctx->hw;
++	struct clk *user1, *user2;
++	long rounded;
++
++	user1 = clk_hw_get_clk(hw, NULL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, user1);
++
++	user2 = clk_hw_get_clk(hw, NULL);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, user2);
++
++	KUNIT_ASSERT_EQ(test,
++			clk_set_rate_range(user1, 1000, 2000),
++			0);
++
++	KUNIT_EXPECT_EQ(test,
++			clk_set_rate_range(user2, 3000, 4000),
++			-EINVAL);
++
++	KUNIT_EXPECT_EQ(test, clk_set_rate(user1, 1500), 0);
++
++	rounded = clk_round_rate(user1, 1500);
++	KUNIT_ASSERT_GT(test, rounded, 0);
++	KUNIT_EXPECT_GE(test, rounded, 1000);
++	KUNIT_EXPECT_LE(test, rounded, 2000);
++
++	clk_put(user2);
++	clk_put(user1);
++}
++
+ /*
+  * Test that if our clock has some boundaries and we try to round a rate
+@@ -1754,6 +1792,7 @@ static struct kunit_case clk_range_test_cases[] = {
+ 	KUNIT_CASE(clk_range_test_set_range),
+ 	KUNIT_CASE(clk_range_test_set_range_invalid),
+ 	KUNIT_CASE(clk_range_test_multiple_disjoints_range),
++	KUNIT_CASE(clk_range_test_disjoint_rollback),
+ 	KUNIT_CASE(clk_range_test_set_range_round_rate_lower),
+ 	KUNIT_CASE(clk_range_test_set_range_set_rate_lower),
+ 	KUNIT_CASE(clk_range_test_set_range_set_round_rate_consistent_lower),

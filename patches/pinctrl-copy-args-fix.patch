@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: pinctrl: devicetree: reject #pinctrl-cells overflowing args array
+
+pinctrl_copy_args() writes nr_cells + 1 entries into
+out_args->args[], which has MAX_PHANDLE_ARGS (16)
+entries. nr_cells comes from the #pinctrl-cells
+property of the pin controller's parent node, with
+no upper bound checked anywhere before the copy.
+
+With a crafted device tree setting #pinctrl-cells
+to 16 or more and a pins property holding at least
+that many cells, pinctrl_parse_index_with_args()
+copies past the end of the caller's stack
+of_phandle_args. Its in-tree callers check
+args_count only after the copy returns:
+pinctrl-single accepts 2-3 (or at least 3) and the
+TI iodelay iterator checks a minimum, so none of
+them bounds the copy itself. #pinctrl-cells =
+INT_MAX also overflows nr_cells + 1 in
+pinctrl_get_list_and_count() before the copy.
+
+Reject nr_cells >= MAX_PHANDLE_ARGS before the
++ 1 arithmetic in both places. The boundary is
+exact: nr_cells == 15 writes 16 entries, indices
+0..15, filling args[] without overflow, while
+16 writes 17. This mirrors the MAX_PHANDLE_ARGS
+bounds in drivers/of/base.c and the index < 0
+check in __of_parse_phandle_with_args(), and
+returns -EINVAL like the existing index check
+in this function. Legitimate bindings use 1-2
+cells, so nothing valid is rejected.
+
+No Fixes tag: no introducing commit is identified
+(available tree history is a single shallow commit).
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/pinctrl/devicetree.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pinctrl/devicetree.c b/drivers/pinctrl/devicetree.c
+index 465b430..97e17a4 100644
+--- a/drivers/pinctrl/devicetree.c
++++ b/drivers/pinctrl/devicetree.c
+@@ -343,6 +343,9 @@ static int pinctrl_get_list_and_count(const struct device_node *np,
+ 	if (*cells_size < 0)
+ 		return -ENOENT;
+ 
++	if (*cells_size >= MAX_PHANDLE_ARGS)
++		return -EINVAL;
++
+ 	/* First element is always the index within the pinctrl device */
+ 	*nr_elements = (size / sizeof(**list)) / (*cells_size + 1);
+ 
+@@ -393,11 +396,12 @@ static int pinctrl_copy_args(const struct device_node *np,
+ 
+ 	memset(out_args, 0, sizeof(*out_args));
+ 	out_args->np = (struct device_node *)np;
+-	out_args->args_count = nr_cells + 1;
+ 
+-	if (index >= nr_elem)
++	if (index < 0 || index >= nr_elem || nr_cells < 0 ||
++	    nr_cells >= MAX_PHANDLE_ARGS)
+ 		return -EINVAL;
+ 
++	out_args->args_count = nr_cells + 1;
+ 	list += index * (nr_cells + 1);
+ 
+ 	for (i = 0; i < nr_cells + 1; i++)

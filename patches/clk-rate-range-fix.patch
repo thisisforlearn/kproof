@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: clk: roll back min/max_rate on failed clk_set_rate_range_nolock()
+
+clk_set_rate_range_nolock() saves the old min/max, stores the new
+range in struct clk, and only then calls
+clk_core_check_boundaries(). If that check fails, it returns
+-EINVAL via goto out without restoring the saved values -- despite
+the "Save the current values in case we need to rollback the
+change" comment, and unlike the clk_core_set_rate_nolock() failure
+path below it, which does restore old_min/old_max.
+
+The rejected range stays linked in core->clks. When it is disjoint
+from another consumer, clk_core_get_boundaries() aggregates it
+into an inverted window (e.g. a valid [1000, 2000] user plus a
+rejected [3000, 4000] user gives [3000, 2000]): clk_set_rate() then
+always fails (no rate satisfies the clk_calc_new_rates() range
+check) and clk_round_rate() can return a rate outside the valid
+user's own maximum. Every consumer of the core is wedged until
+the rejected consumer calls clk_put(), which unlinks it before
+resetting its range and so masks the bug.
+
+Restore old_min/old_max on the boundary-check failure, mirroring
+the existing set_rate rollback. The old values are exactly what
+must be restored: 0/ULONG_MAX for a fresh consumer (see
+clk_alloc()), or the previously set valid range for a consumer
+changing its range. The exclusive rate protect/unprotect around
+the change is already balanced via the out: label, and no other
+state is touched before the check.
+
+Caller audit: the only callers of clk_set_rate_range_nolock()
+are clk_set_rate_range() -- and, through it, clk_set_min_rate(),
+clk_set_max_rate() and clk_drop_range() -- plus __clk_put(), which
+resets an already-unlinked consumer to (0, ULONG_MAX) and is
+unaffected. Fixing the nolock helper fixes every path.
+
+No Fixes: tag: this tree is shallow, so the introducing commit
+is not identifiable locally.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 8103450..0000000 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -2745,7 +2745,9 @@ static int clk_set_rate_range_nolock(struct clk *clk,
+ 	clk->min_rate = min;
+ 	clk->max_rate = max;
+ 
+ 	if (!clk_core_check_boundaries(clk->core, min, max)) {
++		clk->min_rate = old_min;
++		clk->max_rate = old_max;
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}

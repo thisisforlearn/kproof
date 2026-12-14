@@ -25,15 +25,15 @@
 #                      if (portnum < 0) portnum = -portnum;  :44-45
 #                      return -ENOENT if out of range        :48-49
 # Writing -2147483648 gives portnum == INT_MIN; the negation at :45
-# is signed integer overflow (UB, caught by the signed-overflow
-# sanitizer -- see build-kernel.sh for the CONFIG_UBSAN_INTEGER_WRAP
-# note). Baseline (recover mode): UBSAN reports the negation, the
-# value wraps back to INT_MIN and the range check returns -ENOENT,
-# so the write rc is non-zero on the baseline too. Patched: INT_MIN
-# is rejected with -EINVAL before the negation, write rc non-zero,
-# no UBSAN report. The write rc alone therefore cannot distinguish
-# the legs (busybox $ ? is a generic non-zero for any failed
-# redirection); the UBSAN line is the oracle.
+# is signed integer overflow (UB). Runs 49298503845/49304417291
+# showed clang -O2 folds the negation into the range checks and
+# drops the sanitizer check (no report), and -O0 does not compile
+# this TU (inline asm constraints), so the oracle is the errno:
+# baseline wraps back to INT_MIN and the range check returns
+# -ENOENT; patched rejects with -EINVAL before the negation. The
+# guest captures the write's stderr text (strerror) for the host
+# checker; a UBSAN negation report, if one ever fires, is accepted
+# as equivalent baseline evidence.
 #
 # The companion attribute is created by create_sysfs_files()
 # (ehci-sysfs.c:143-157) on ehci_to_hcd(ehci)->self.controller --
@@ -180,10 +180,15 @@ log "companion value before write: [$BEFORE]"
 # Patched expectation: the write fails (-EINVAL in the kernel) and
 # this shell sees a generic non-zero rc; baseline expectation: the
 # UBSAN report fires, then -ENOENT, also a non-zero rc.
-log "writing -2147483648 to $ATTR (baseline: UBSAN negation report for ehci-sysfs expected; patched: write rejected, no UBSAN report)"
-setsid /bin/sh -c "printf '%s\n' '-2147483648' > '$ATTR'"
+log "writing -2147483648 to $ATTR (baseline: wrapped negation falls into the -ENOENT range check; patched: -EINVAL reject before the negation)"
+mkdir -p /tmp 2>/dev/null || true
+ERRF=/tmp/ehci-write.err
+( : > "$ERRF" ) 2>/dev/null || ERRF=""
+setsid /bin/sh -c "printf '%s\n' '-2147483648' > '$ATTR'" 1>/dev/null 2>"$ERRF"
 WRITE_RC=$?
 log "companion write attempt returned rc=$WRITE_RC"
+WRITE_ERR=$(cat "$ERRF" 2>/dev/null || true)
+log "companion write errno: [$WRITE_ERR]"
 
 sleep 2
 

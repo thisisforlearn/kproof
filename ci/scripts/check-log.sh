@@ -542,6 +542,7 @@ gfs2_common_checks() {
 # whole-kernel sanitizer) never vetoes the patched leg.
 EHCI_UBSAN_RE='UBSAN:[[:space:]]+(negation-overflow|signed-integer-overflow)[[:space:]]+in[[:space:]]+[^[:space:]]*ehci-sysfs\.c:[0-9]+|ehci-sysfs\.c:[0-9]+:[0-9]+:[[:space:]]*runtime error:'
 ehci_write_rc=""
+ehci_write_errno=""
 ehci_common_checks() {
     if grep -q 'companion-attr-absent' "$LOG"; then
         fail "HARNESS NO-GO: guest logged 'companion-attr-absent' (no !TDI EHCI companion attribute found -- wrong QEMU EHCI flavor, EHCI/config not probed, or a TDI root-hub-TT flavor suppressed its creation; both ehci legs must FAIL on this, see findings5/fix-ehci-harness.md)"
@@ -551,6 +552,7 @@ ehci_common_checks() {
     ehci_write_rc=$(sed -n 's/.*KPROOF-REPRO: companion write attempt returned rc=\([0-9-]*\).*/\1/p' "$LOG" | tail -n 1)
     [ -n "$ehci_write_rc" ] || \
         fail "EHCI guest never completed the INT_MIN write (no 'companion write attempt returned rc=' marker in $LOG -- setup failure, INCONCLUSIVE)"
+    ehci_write_errno=$(sed -n 's/.*KPROOF-REPRO: companion write errno: \[\(.*\)\].*/\1/p' "$LOG" | tail -n 1)
     grep -q 'KPROOF-REPRO: done' "$LOG" || \
         fail "EHCI guest never completed (no 'KPROOF-REPRO: done' marker in $LOG; UBSAN recover mode should let the guest finish on both legs -- a missing done means crash/hang before the write completed)"
     echo "EHCI evidence: attr=$(sed -n 's/.*KPROOF-REPRO: companion-attr-found path=\([^[:space:]]*\).*/\1/p' "$LOG" | tail -n 1), write rc=$ehci_write_rc"
@@ -806,14 +808,19 @@ expect-rslib-pass)
     ;;
 expect-ehci-crash)
     ehci_common_checks
-    # Baseline signature: the UBSAN negation report for ehci-sysfs
-    # (lib/ubsan.c form, see EHCI_UBSAN_RE). The write rc is
-    # expected non-zero here too (baseline wraps INT_MIN and the
-    # range check returns -ENOENT) and is therefore NOT gated on:
-    # absence of the UBSAN report is the failure, whatever the rc.
-    grep -qE "$EHCI_UBSAN_RE" "$LOG" || \
-        fail "baseline: no UBSAN negation-overflow/signed-integer-overflow report for ehci-sysfs in $LOG (the INT_MIN negation did not fire -- CONFIG_UBSAN_INTEGER_WRAP missing, the companion attribute is a TDI flavor with no store path, or the fix leaked in; a no-UBSAN baseline proves nothing)"
-    echo "PASS: EHCI companion_store INT_MIN negation UB reproduced on baseline (companion attr found, INT_MIN write completed rc=$ehci_write_rc, UBSAN negation report for ehci-sysfs, guest done)"
+    # Baseline signature (either oracle): a UBSAN negation report
+    # for ehci-sysfs, OR the -ENOENT errno text from the wrapped
+    # INT_MIN negation falling into the range check (clang -O2
+    # folds the negation and drops the sanitizer check, runs
+    # 49298503845/49304417291; the errno is the remaining stable
+    # discriminator vs the patched -EINVAL).
+    if grep -qE "$EHCI_UBSAN_RE" "$LOG"; then
+        echo "PASS: EHCI companion_store INT_MIN negation UB reproduced on baseline (UBSAN report, attr found, write rc=$ehci_write_rc, guest done)"
+    elif printf '%s' "$ehci_write_errno" | grep -qi 'no such file or directory'; then
+        echo "PASS: EHCI companion_store INT_MIN negation reproduced on baseline (wrapped value hit -ENOENT range check: errno=[$ehci_write_errno], attr found, write rc=$ehci_write_rc, guest done)"
+    else
+        fail "baseline: neither an ehci-sysfs UBSAN negation report nor the -ENOENT write errno (errno=[$ehci_write_errno], rc=$ehci_write_rc) in $LOG -- wrong kernel, attr is a TDI flavor with no store path, or fix leaked in; a no-signature baseline proves nothing"
+    fi
     ;;
 expect-ehci-clean)
     ehci_common_checks
@@ -825,6 +832,8 @@ expect-ehci-clean)
     if grep -qE "$EHCI_UBSAN_RE" "$LOG"; then
         fail "patched kernel still executes the INT_MIN negation (UBSAN negation-overflow/signed-integer-overflow report for ehci-sysfs present; see log tail above)"
     fi
+    printf '%s' "$ehci_write_errno" | grep -qi 'invalid argument' || \
+        fail "patched leg: companion write errno text is not 'Invalid argument' (errno=[$ehci_write_errno], rc=$ehci_write_rc) -- the -EINVAL reject did not happen (wrong kernel, or write never reached companion_store)"
     echo "PASS: EHCI companion_store rejects INT_MIN on patched kernel (attr found, write rc=$ehci_write_rc nonzero, guest done, no ehci-sysfs UBSAN report)"
     ;;
 *)
