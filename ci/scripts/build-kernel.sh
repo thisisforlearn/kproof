@@ -3,19 +3,21 @@
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
 # m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
-# gpio-merrifield; see
+# gpio-merrifield, bitmap, rslib; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
 # (INO_STATE_CLEARING BUG race, two-leg), plx_dma (fault-on-unbind
-# BAR cookie, two-leg) and gpio-merrifield (BAR1 probe readl, two-leg);
+# BAR cookie, two-leg), gpio-merrifield (BAR1 probe readl, two-leg),
+# bitmap (oversized shift_right wild memset, KUnit two-leg) and
+# rslib (non-coprime prim hang, KUnit two-leg);
 # the earlier generic BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -57,12 +59,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib)" >&2
         exit 1
         ;;
 esac
@@ -231,6 +233,21 @@ CONFIG="$BUILD_DIR/.config"
 #     built-in driver by driver_override. X86_INTEL_MID also selects
 #     I2C/DW_APB_TIMER/INTEL_SCU_PCI (:636-638); those are pulled in
 #     automatically and are not asserted (not on the repro path).
+#   bitmap: BITMAP_SHIFT_KUNIT_TEST (lib/Kconfig.debug hunk of
+#     patches/lib-bitmap-shift-test.patch) is a tristate depending on
+#     KUNIT; lib/bitmap.o is obj-y unconditionally (lib/Makefile:56),
+#     so no select is needed. Force KUNIT + the test =y: built-in
+#     KUnit runs at boot before /init. lib/test_bitmap.c is NOT
+#     KUnit in this tree (kselftest module, CONFIG_TEST_BITMAP), so
+#     it is deliberately not enabled.
+#   rslib: REED_SOLOMON_PRIM_KUNIT_TEST (lib/Kconfig.debug hunk of
+#     patches/lib-rslib-prim-test.patch) is a tristate depending on
+#     KUNIT and selecting REED_SOLOMON (lib/Kconfig:255; reached via
+#     lib/Makefile:161 into lib/reed_solomon/). Force KUNIT + the
+#     test (+ REED_SOLOMON explicitly) =y. The legacy
+#     CONFIG_REED_SOLOMON_TEST / test_rslib.c boot selftest is
+#     deliberately NOT enabled: its module_init runs heavy random
+#     trials and cannot report a hang per-case.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -363,6 +380,29 @@ case "$KPROOF_DRIVER" in
             -e X86_INTEL_MID \
             -e GPIO_MERRIFIELD
         ASSERT_SYMBOLS="CONFIG_GPIOLIB CONFIG_X86_EXTENDED_PLATFORM CONFIG_X86_PLATFORM_DEVICES CONFIG_X86_INTEL_MID CONFIG_GPIO_MERRIFIELD CONFIG_GPIO_TANGIER"
+        ;;
+    bitmap)
+        # Built-in only (=y, never =m): the KUnit oversized-shift
+        # case must run during boot initcalls so KTAP (patched) or
+        # the wild-memset BUG (baseline) reaches the serial log
+        # before /init. bitmap.o is obj-y unconditionally.
+        scripts/config --file "$CONFIG" \
+            -e KUNIT \
+            -e BITMAP_SHIFT_KUNIT_TEST
+        ASSERT_SYMBOLS="CONFIG_KUNIT CONFIG_BITMAP_SHIFT_KUNIT_TEST"
+        ;;
+    rslib)
+        # Built-in only (=y, never =m): the KUnit prim cases must
+        # run during boot initcalls so the hang FAIL (baseline) or
+        # full pass (patched) is in KTAP before /init; the guest
+        # finisher then powers off even with a kthread leaked on
+        # the other vCPU. REED_SOLOMON is also selected by the
+        # test symbol; forcing it here proves the chain.
+        scripts/config --file "$CONFIG" \
+            -e KUNIT \
+            -e REED_SOLOMON \
+            -e REED_SOLOMON_PRIM_KUNIT_TEST
+        ASSERT_SYMBOLS="CONFIG_KUNIT CONFIG_REED_SOLOMON CONFIG_REED_SOLOMON_PRIM_KUNIT_TEST"
         ;;
 esac
 

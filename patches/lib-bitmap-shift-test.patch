@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] lib/bitmap: add KUnit test for oversized shift_right
+
+Add a KUnit suite covering bitmap_shift_right() with a runtime
+shift >= nbits (nbits=64, shift=128): every valid source bit is
+shifted out, so the documented logical-shift result is an
+all-zero bitmap. A normal-shift case guards the unchanged path.
+
+lib/test_bitmap.c is a kselftest module, not a KUnit suite, and
+the test needs KTAP output, so this adds a dedicated suite in
+lib/tests/ mirroring the sbitmap KUnit wiring (Kconfig.debug
+plus lib/tests/Makefile). nbits/shift reach the code through a
+noinline helper: bitmap_shift_right() is __always_inline with a
+small_const_nbits() fast path, so a compile-time-constant nbits
+would never call __bitmap_shift_right().
+
+On unfixed code the oversized case faults in the wild memset
+in __bitmap_shift_right() and panics mid-case, before any KTAP
+result line for the suite is emitted.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+diff --git a/lib/Kconfig.debug b/lib/Kconfig.debug
+index 2d22638..ed50f0b 100644
+--- a/lib/Kconfig.debug
++++ b/lib/Kconfig.debug
+@@ -3571,6 +3571,17 @@ config GLOB_KUNIT_TEST
+ 
+ 	  If unsure, say N
+ 
++config BITMAP_SHIFT_KUNIT_TEST
++	tristate "KUnit test for oversized bitmap shifts" if !KUNIT_ALL_TESTS
++	depends on KUNIT
++	default KUNIT_ALL_TESTS
++	help
++	  Enable this option to test bitmap_shift_right() with
++	  runtime shift >= nbits, which must produce an all-zero
++	  bitmap via __bitmap_shift_right().
++
++	  If unsure, say N.
++
+ config PRANDOM_KUNIT_TEST
+ 	tristate "KUnit test for prandom" if !KUNIT_ALL_TESTS
+ 	depends on KUNIT
+diff --git a/lib/tests/Makefile b/lib/tests/Makefile
+index df0537e..5507d8d 100644
+--- a/lib/tests/Makefile
++++ b/lib/tests/Makefile
+@@ -6,6 +6,7 @@
+ CFLAGS_bitfield_kunit.o := $(DISABLE_STRUCTLEAK_PLUGIN)
+ obj-$(CONFIG_842_DECOMPRESS_KUNIT_TEST) += 842_decompress_kunit.o
+ obj-$(CONFIG_BASE64_KUNIT) += base64_kunit.o
++obj-$(CONFIG_BITMAP_SHIFT_KUNIT_TEST) += bitmap_shift_kunit.o
+ obj-$(CONFIG_BITOPS_KUNIT) += bitops_kunit.o
+ obj-$(CONFIG_BITFIELD_KUNIT) += bitfield_kunit.o
+ obj-$(CONFIG_BITS_TEST) += test_bits.o
+diff --git a/lib/tests/bitmap_shift_kunit.c b/lib/tests/bitmap_shift_kunit.c
+new file mode 100644
+index 0000000..4dc7b2c
+--- /dev/null
++++ b/lib/tests/bitmap_shift_kunit.c
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit tests for oversized bitmap_shift_right() shifts.
++ */
++
++#include <kunit/test.h>
++#include <linux/bitmap.h>
++#include <linux/module.h>
++
++/*
++ * bitmap_shift_right() is __always_inline and uses the
++ * small_const_nbits() fast path when nbits is a compile-time
++ * constant <= BITS_PER_LONG. Passing nbits through a noinline
++ * helper keeps it a runtime value, so the out-of-line
++ * __bitmap_shift_right() path is the one exercised.
++ */
++static __noinline void bitmap_shift_right_runtime(unsigned long *dst,
++						  const unsigned long *src,
++						  unsigned int shift,
++						  unsigned int nbits)
++{
++	bitmap_shift_right(dst, src, shift, nbits);
++}
++
++static void bitmap_shift_right_oversized(struct kunit *test)
++{
++	DECLARE_BITMAP(src, 128);
++	DECLARE_BITMAP(dst, 128);
++	unsigned int nbits = 64;
++	unsigned int shift = 128;
++
++	bitmap_fill(src, nbits);
++	bitmap_fill(dst, nbits);
++
++	/*
++	 * Shifting right by at least nbits shifts every valid
++	 * source bit out, so the result must be all zero
++	 * (*dst = *src >> n, zeros fed into the top).
++	 */
++	bitmap_shift_right_runtime(dst, src, shift, nbits);
++	KUNIT_EXPECT_TRUE(test, bitmap_empty(dst, nbits));
++
++	bitmap_fill(dst, nbits);
++	__bitmap_shift_right(dst, src, shift, nbits);
++	KUNIT_EXPECT_TRUE(test, bitmap_empty(dst, nbits));
++}
++
++static void bitmap_shift_right_normal(struct kunit *test)
++{
++	DECLARE_BITMAP(src, 128);
++	DECLARE_BITMAP(dst, 128);
++	unsigned int nbits = 64;
++	unsigned int shift = 1;
++
++	bitmap_zero(src, nbits);
++	bitmap_zero(dst, nbits);
++	set_bit(1, src);
++	set_bit(63, src);
++
++	bitmap_shift_right_runtime(dst, src, shift, nbits);
++	KUNIT_EXPECT_EQ(test, bitmap_weight(dst, nbits), 2U);
++	KUNIT_EXPECT_TRUE(test, test_bit(0, dst));
++	KUNIT_EXPECT_TRUE(test, test_bit(62, dst));
++	KUNIT_EXPECT_FALSE(test, test_bit(63, dst));
++}
++
++static struct kunit_case bitmap_shift_test_cases[] = {
++	KUNIT_CASE(bitmap_shift_right_oversized),
++	KUNIT_CASE(bitmap_shift_right_normal),
++	{}
++};
++
++static struct kunit_suite bitmap_shift_test_suite = {
++	.name = "bitmap_shift",
++	.test_cases = bitmap_shift_test_cases,
++};
++
++kunit_test_suite(bitmap_shift_test_suite);
++
++MODULE_DESCRIPTION("KUnit tests for oversized bitmap shifts");
++MODULE_LICENSE("GPL");

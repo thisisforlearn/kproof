@@ -15,6 +15,8 @@
 #   check-log.sh <serial.log> <expect-leak|expect-noleak>
 #   check-log.sh <serial.log> <expect-gfs2-crash|expect-gfs2-clean>
 #   check-log.sh <serial.log> <expect-jffs2-crash|expect-jffs2-clean>
+#   check-log.sh <serial.log> <expect-bitmap-pass|expect-bitmap-crash>
+#   check-log.sh <serial.log> <expect-rslib-pass|expect-rslib-hang>
 #   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
 #   <rip_regex> (BAR modes only) is a grep -E alternation of the
 #   expected faulting / probe-path symbol names for the matrix driver
@@ -192,13 +194,34 @@
 #       and the guest `JFFS2-REPRO: done` marker (printed only when
 #       every iteration completed).
 #
+#   Lib modes (no <rip_regex> needed; findings5/fix-lib-harness.md).
+#   Bitmap (suite "bitmap_shift", case bitmap_shift_right_oversized
+#   runs first): expect-bitmap-crash (baseline) PASS requires the
+#       "# Subtest: bitmap_shift" header, a page-fault BUG with a
+#       co-located RIP naming __bitmap_shift_right/memset (30-line
+#       window, BAR construction) and a "Kernel panic" -- the wild
+#       memset panics mid-case, so KTAP is incomplete and no
+#       done marker is required. A clean all-ok suite FAILS here.
+#   expect-bitmap-pass (patched): KTAP header + at least one
+#       bitmap_shift ok line, zero not-ok, no BUG/panic, done.
+#   Rslib (suite "rslib_prim"): the hang case runs init_rs_gfp in
+#       a kthread with a 3s timeout, so baseline completes KTAP
+#       with `not ok` for rslib_prim_hang_rejected plus the test's
+#       "hang detected" info line, and the guest still finishes
+#       (worker leaked on the other vCPU).
+#   expect-rslib-hang (baseline) PASS requires that hang line,
+#       at least one rslib_prim not-ok AND at least one ok (the
+#       coprime case ran first), KTAP header and done.
+#   expect-rslib-pass (patched): full all-ok rslib_prim KTAP,
+#       no BUG/panic, done.
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -212,14 +235,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -318,6 +341,51 @@ kunit_common_checks() {
     kunit_ok_count=$( { grep -E "$KUNIT_OK_RE" "$LOG" || true; } | grep -vE "$KUNIT_NOT_OK_RE" | grep -c . || true )
     kunit_not_ok_count=$(grep -cE "$KUNIT_NOT_OK_RE" "$LOG" || true)
 }
+
+# --- lib KUnit signatures (bitmap_shift / rslib_prim suites) -------------
+# Same KTAP construction as the sbitmap patterns above, parameterised
+# by suite name. lib_common_checks() is the sbitmap common check
+# generalised: KTAP header for $1 plus the guest finisher marker;
+# counts ok (not-ok filtered out) / not-ok lines matching $2 / $3.
+BITMAP_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?bitmap_shift(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+BITMAP_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?bitmap_shift(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+BITMAP_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?bitmap_shift[[:space:]]*$'
+RSLIB_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?rslib_prim(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+RSLIB_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?rslib_prim(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+lib_ok_count=0
+lib_not_ok_count=0
+lib_common_checks() {
+    if ! grep -qE 'KTAP version' "$LOG" && ! grep -qE "# Subtest: $1" "$LOG"; then
+        fail "no KTAP header in $LOG (neither a 'KTAP version' line nor a '# Subtest: $1' line; $1 KUnit suite never ran?)"
+    fi
+    if ! grep -q 'KPROOF-REPRO: done' "$LOG" && ! grep -q 'KPROOF-REPRO: guest reached init' "$LOG"; then
+        fail "guest finisher never completed (no 'KPROOF-REPRO: done' / 'KPROOF-REPRO: guest reached init' marker; guest did not reach /init or hung before it)"
+    fi
+    lib_ok_count=$( { grep -E "$2" "$LOG" || true; } | grep -vE "$3" | grep -c . || true )
+    lib_not_ok_count=$(grep -cE "$3" "$LOG" || true)
+}
+
+# Bitmap baseline signature: page-fault BUG header with a co-located
+# RIP naming the wild-memset site (30-line BAR window). Computed for
+# both bitmap modes (the pass mode vetoes on it).
+BITMAP_RIP_RE='RIP: 0010:(__bitmap_shift_right|bitmap_shift_right_runtime|bitmap_shift_right|memset|__memset)(\+0x[0-9a-f]+)?'
+bitmap_bug_seen=false
+bitmap_crash_ok=false
+if [ "$MODE" = "expect-bitmap-crash" ] || [ "$MODE" = "expect-bitmap-pass" ]; then
+    while IFS= read -r bugline; do
+        bitmap_bug_seen=true
+        lineno=${bugline%%:*}
+        case "$lineno" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        start=$((lineno + 1))
+        end=$((lineno + 30))
+        if sed -n "${start},${end}p" "$LOG" | grep -qE "$BITMAP_RIP_RE"; then
+            bitmap_crash_ok=true
+            break
+        fi
+    done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
+fi
 
 # CR2 must equal BAR port + PIO_OFFSET (0x10000) + fault offset.
 # repro-bar-bind.sh prints the expected value before triggering the
@@ -617,7 +685,75 @@ expect-jffs2-clean)
         fail "patched leg: no 'JFFS2-REPRO: done' marker in $LOG (not all iterations completed)"
     echo "PASS: no jffs2 BUG/panic on patched kernel ($iter137_count rc=137 iterations, JFFS2-REPRO: done)"
     ;;
+expect-bitmap-crash)
+    # Baseline signature: the oversized case (first in the suite)
+    # faults in the wild memset and panics mid-KUnit. PASS requires
+    # the suite header, the co-located BUG/RIP pair, and Kernel
+    # panic, and FAILS if the suite completed ok (clean kernel /
+    # fix leaked in). Done marker not required (panic pre-/init).
+    grep -q '# Subtest: bitmap_shift' "$LOG" || \
+        fail "baseline: no '# Subtest: bitmap_shift' header in $LOG (bitmap_shift KUnit suite never started)"
+    if grep -qE "$BITMAP_SUITE_OK_RE" "$LOG"; then
+        fail "baseline: bitmap_shift suite completed ok (clean run; the oversized-shift wild memset did not fire -- wrong kernel, or the fix leaked in)"
+    fi
+    if [ "$bitmap_crash_ok" != true ]; then
+        if [ "$bitmap_bug_seen" = true ]; then
+            fail "baseline: page-fault BUG present but no co-located RIP matching __bitmap_shift_right/memset within the following 30 lines"
+        fi
+        fail "baseline: no 'BUG: unable to handle page fault for address:' header with co-located RIP matching __bitmap_shift_right/memset within 30 lines (bug did not fire, or a setup failure kept the case from running -- see log tail above)"
+    fi
+    grep -qE 'Kernel panic' "$LOG" || \
+        fail "baseline: BUG/RIP signature present but no 'Kernel panic' in $LOG (expected oops=panic termination mid-KUnit)"
+    echo "PASS: bitmap oversized-shift wild memset reproduced on baseline ('# Subtest: bitmap_shift' + BUG header + co-located RIP matching __bitmap_shift_right/memset + Kernel panic; KTAP incomplete, no suite-ok line)"
+    ;;
+expect-bitmap-pass)
+    lib_common_checks bitmap_shift "$BITMAP_OK_RE" "$BITMAP_NOT_OK_RE"
+    [ "$bitmap_bug_seen" = false ] || fail "patched kernel still page-faults (BUG header present; see log tail above)"
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    if [ "$lib_not_ok_count" -gt 0 ]; then
+        echo "bitmap_shift not-ok lines in $LOG:" >&2
+        grep -E "$BITMAP_NOT_OK_RE" "$LOG" >&2 || true
+        fail "patched kernel: $lib_not_ok_count bitmap_shift 'not ok' line(s) present (see above); expected all bitmap_shift cases ok"
+    fi
+    [ "$lib_ok_count" -gt 0 ] || fail "no bitmap_shift 'ok' line (suite or case) in $LOG; bitmap_shift KUnit suite produced no pass result"
+    echo "PASS: bitmap_shift KUnit suite passed ($lib_ok_count ok line(s), 0 not-ok, KTAP header present, guest finisher completed, no BUG/panic)"
+    ;;
+expect-rslib-hang)
+    # Baseline signature: the kthread timeout path reports FAIL
+    # with the test's "hang detected" info line, the coprime case
+    # (ran first) is ok, and the guest still finishes -- the
+    # spinning worker holds rslistlock on another vCPU while the
+    # finisher powers off. A hang that wedges the whole boot
+    # (no done marker) fails here via lib_common_checks: that is
+    # inconclusive, not a pass.
+    lib_common_checks rslib_prim "$RSLIB_OK_RE" "$RSLIB_NOT_OK_RE"
+    grep -q 'hang detected' "$LOG" || \
+        fail "baseline: no 'hang detected' line in $LOG (rslib_prim_hang_rejected timeout path never fired -- wrong kernel, or init_rs_gfp returned for another reason)"
+    [ "$lib_not_ok_count" -gt 0 ] || \
+        fail "baseline: no rslib_prim 'not ok' line in $LOG ($lib_ok_count ok line(s)); hang case did not report FAIL -- tests did not bite"
+    [ "$lib_ok_count" -gt 0 ] || \
+        fail "baseline: no rslib_prim 'ok' line in $LOG (rslib_prim_coprime_ok must pass first, before the hang case)"
+    echo "PASS: rslib non-coprime prim hang detected on baseline (hang detected + $lib_not_ok_count rslib_prim not-ok line(s), $lib_ok_count ok line(s), KTAP header present, guest finisher completed despite leaked kthread)"
+    ;;
+expect-rslib-pass)
+    lib_common_checks rslib_prim "$RSLIB_OK_RE" "$RSLIB_NOT_OK_RE"
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    if grep -q 'hang detected' "$LOG"; then
+        fail "patched kernel still hangs on prim=5 ('hang detected' line present; see log tail above)"
+    fi
+    if [ "$lib_not_ok_count" -gt 0 ]; then
+        echo "rslib_prim not-ok lines in $LOG:" >&2
+        grep -E "$RSLIB_NOT_OK_RE" "$LOG" >&2 || true
+        fail "patched kernel: $lib_not_ok_count rslib_prim 'not ok' line(s) present (see above); expected all rslib_prim cases ok"
+    fi
+    [ "$lib_ok_count" -gt 0 ] || fail "no rslib_prim 'ok' line (suite or case) in $LOG; rslib_prim KUnit suite produced no pass result"
+    echo "PASS: rslib_prim KUnit suite passed ($lib_ok_count ok line(s), 0 not-ok, KTAP header present, guest finisher completed, no hang/panic)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-crash or expect-clean)"
     ;;
 esac

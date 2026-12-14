@@ -103,13 +103,46 @@ name: kproof kernel verify
 # see ci/scripts/build-kernel.sh). The BAR checker modes are reused
 # verbatim. See findings4/fix-gpio-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield} x {baseline, patched} = 12 jobs
+# bitmap (driver=bitmap; patches/lib-bitmap-shift-fix.patch with
+# its KUnit tests patches/lib-bitmap-shift-test.patch, suite
+# "bitmap_shift"):
+#   baseline (test patch ONLY): the oversized-shift case
+#            (runtime nbits=64, shift=128) faults in the wild
+#            memset and panics mid-KUnit (checker mode
+#            expect-bitmap-crash: KTAP header + BUG + co-located
+#            RIP + Kernel panic; no done marker).
+#   patched  (fix patch THEN test patch): suite passes all-ok
+#            (checker mode expect-bitmap-pass) and the guest
+#            finisher completes.
+# Guest driver: the default minimal finisher
+# (ci/scripts/repro-sbitmap-kunit.sh via make-initramfs.sh default),
+# as on the sbitmap legs. See findings5/fix-lib-harness.md.
+#
+# rslib (driver=rslib; patches/lib-rslib-prim-fix.patch with its
+# KUnit tests patches/lib-rslib-prim-test.patch, suite
+# "rslib_prim"):
+#   baseline (test patch ONLY): init_rs_gfp(8, 0x11d, 0, 5, 2)
+#            runs in a kthread with a 3s completion timeout; it
+#            spins forever in codec_init() holding rslistlock,
+#            the case reports FAIL "hang detected", and the
+#            guest still finishes on the other vCPU (checker
+#            mode expect-rslib-hang).
+#   patched  (fix patch THEN test patch): init_rs_gfp returns
+#            NULL promptly, suite passes all-ok (checker mode
+#            expect-rslib-pass).
+# Guest driver: the default minimal finisher, as above. QEMU runs
+# the default QEMU_SMP=2 on these legs (essential for the rslib
+# baseline: the leaked spinning kthread must not starve the
+# timeout/finisher path on a single CPU).
+# See findings5/fix-lib-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib} x {baseline, patched} = 16 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
 # actually applied by build-kernel.sh is the matrix `patch_files`
 # string, passed as PATCH_FILES, gated by the matrix
-# `build_apply_patch` env value: sbitmap legs always apply (the
+# `build_apply_patch` env value: sbitmap/bitmap/rslib legs always apply (the
 # baseline leg applies the test patch alone; order matters on the
 # patched leg: fix first, tests second), the selinux baseline leg
 # applies NOTHING (build_apply_patch=false, patch_files=""), and the
@@ -285,6 +318,35 @@ jobs:
             offset: "0x00"
             devhint: "piix3-ide"
             rip_re: "mrfld_gpio_probe"
+          # driver=bitmap, two legs (KUnit suite "bitmap_shift";
+          # fix patches/lib-bitmap-shift-fix.patch, tests
+          # patches/lib-bitmap-shift-test.patch). Like sbitmap:
+          # build_apply_patch=true on both legs (baseline = test
+          # patch alone; patched = fix THEN test, order matters).
+          #   baseline: apply_patch=false -> expect-bitmap-crash
+          #   patched:  apply_patch=true  -> expect-bitmap-pass
+          - driver: bitmap
+            apply_patch: false
+            build_apply_patch: "true"
+            patch_files: "lib-bitmap-shift-test.patch"
+          - driver: bitmap
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "lib-bitmap-shift-fix.patch lib-bitmap-shift-test.patch"
+          # driver=rslib, two legs (KUnit suite "rslib_prim";
+          # fix patches/lib-rslib-prim-fix.patch, tests
+          # patches/lib-rslib-prim-test.patch). Same shape as
+          # bitmap above.
+          #   baseline: apply_patch=false -> expect-rslib-hang
+          #   patched:  apply_patch=true  -> expect-rslib-pass
+          - driver: rslib
+            apply_patch: false
+            build_apply_patch: "true"
+            patch_files: "lib-rslib-prim-test.patch"
+          - driver: rslib
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "lib-rslib-prim-fix.patch lib-rslib-prim-test.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -383,7 +445,7 @@ jobs:
         env:
           KPROOF_DRIVER: ${{ matrix.driver }}
           # APPLY_PATCH comes from the matrix build_apply_patch:
-          # sbitmap legs are always "true" (baseline applies the
+          # sbitmap/bitmap/rslib legs are always "true" (baseline applies the
           # test patch alone), the selinux baseline leg is "false"
           # with an empty PATCH_FILES (applies nothing, no
           # zero-patch guard trip), the selinux patched leg is
@@ -626,6 +688,23 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clean "$RIP_RE"
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-crash "$RIP_RE"
+            fi
+          elif [ "$JOB_DRIVER" = "bitmap" ]; then
+            # lib/bitmap oversized shift: baseline panics mid-KUnit
+            # in the wild memset; patched passes the whole suite.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-bitmap-pass
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-bitmap-crash
+            fi
+          elif [ "$JOB_DRIVER" = "rslib" ]; then
+            # lib/reed_solomon non-coprime prim: baseline reports
+            # the kthread hang as a KUnit FAIL (guest still
+            # finishes); patched returns NULL promptly and passes.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-rslib-pass
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-rslib-hang
             fi
           elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass

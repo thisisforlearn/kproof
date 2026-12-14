@@ -36,6 +36,10 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `plx_dma patched` | `true` | `plx-dma-bar-fix.patch` (fix alone) | `expect-clean` (rip_re below) | Probe rejects the non-MEM BAR0 with `-ENODEV` before `pcim_iomap_regions()`: bind write rc != 0, guest logs `patched-bind-rejected`, skips the unbind trigger, prints done; no BUG/oops/panic |
 | `gpio-merrifield baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-crash` (rip_re below) | Guest force-binds `gpio-merrifield` to the piix3-ide I/O BAR1 (primary IDE cmd port 0x1f0); probe iomaps BAR1 first and its first raw access `readl(base+0)` faults on the PIO cookie; BUG header + co-located RIP `mrfld_gpio_probe` + CR2 = port+0x10000+0x00 panics the guest (no done marker) |
 | `gpio-merrifield patched` | `true` | `gpio-merrifield-bar-fix.patch` (fix alone) | `expect-clean` (rip_re below) | Probe rejects the non-MEM BAR1 with `-ENODEV` before `pcim_iomap_region(pdev, 1, …)`: bind write rc != 0, guest prints done; no BUG/oops/panic |
+| `bitmap baseline` | `false` | `lib-bitmap-shift-test.patch` (test patch **only**) | `expect-bitmap-crash` | Oversized-shift case (runtime `nbits=64`, `shift=128`) faults in the wild `memset` in `__bitmap_shift_right` and panics mid-KUnit: KTAP header + BUG + co-located RIP + `Kernel panic`, no suite-ok line, no done marker |
+| `bitmap patched` | `true` | `lib-bitmap-shift-fix.patch lib-bitmap-shift-test.patch` (fix **then** tests) | `expect-bitmap-pass` | Every `bitmap_shift` case `ok`, no `not ok`, no BUG/panic; guest reaches `/init` and finishes |
+| `rslib baseline` | `false` | `lib-rslib-prim-test.patch` (test patch **only**) | `expect-rslib-hang` | `init_rs_gfp(8, 0x11d, 0, 5, 2)` in a kthread spins forever in `codec_init()` under `rslistlock`; the 3 s completion timeout reports `hang detected` + KUnit FAIL, the coprime case is `ok`, and the guest still finishes on the other vCPU (worker leaked) |
+| `rslib patched` | `true` | `lib-rslib-prim-fix.patch lib-rslib-prim-test.patch` (fix **then** tests) | `expect-rslib-pass` | `init_rs_gfp(…prim=5…)` returns `NULL` promptly; every `rslib_prim` case `ok`, no hang line, no panic; guest finishes |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -106,7 +110,7 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield} × {baseline, patched}` = 12 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`) → upload logs |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib} × {baseline, patched}` = 16 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`) → upload logs |
 | `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
@@ -118,7 +122,7 @@ hang, test not built-in), not that the tests failed.
 | `ci/scripts/repro-plx.sh` | PLX DMA guest driver `/init` runs on plx_dma legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `plx_dma` driver + `setsid`, scans for an INTx-capable I/O-BAR0 device (`ne2k` devhint tiers, same as `repro-bar-bind.sh`), logs the target marker with `expected_cr2` = port+0x10000+0x238, unbinds the native driver, sets `driver_override=plx_dma`, binds from a `setsid` child. Patched (bind rc != 0): logs `patched-bind-rejected`, skips the unbind trigger, prints done. Baseline (bind rc == 0): triggers the fault with a root sysfs unbind from a `setsid` child — the guest panics mid-unbind and never reaches done (see **PLX DMA fault-on-unbind harness** below) |
 | `ci/scripts/repro-gpio-merrifield.sh` | Merrifield GPIO guest driver `/init` runs on gpio-merrifield legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `gpio-merrifield` driver + `setsid`, scans for an I/O-BAR1 device preferring piix3-ide (`8086:7010`, BAR1 = primary IDE cmd port 0x1f0; no INTx requirement — `pci_alloc_irq_vectors` is after the fault), logs the target marker with `expected_cr2` = port+0x10000+0x00, unbinds the native driver, sets `driver_override=gpio-merrifield`, binds from a `setsid` child. Baseline: the probe's first BAR1 `readl` faults and panics the guest mid-bind (no done). Patched (bind rc != 0): prints done (see **gpio-merrifield BAR1 probe harness** below) |
 | `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=`, `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, and the JFFS2 BUG-header/RIP-window + rc=137-iteration gates. (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -768,6 +772,92 @@ bash ci/scripts/check-log.sh serial.log expect-crash \
   'mrfld_gpio_probe'
 # patched leg: APPLY_PATCH=true PATCH_FILES="gpio-merrifield-bar-fix.patch",
 # ... rebuild, then check with expect-clean (same rip_re).
+```
+
+## lib bitmap shift + rslib prim harness
+
+Proof for `patches/lib-bitmap-shift-fix.patch` (guard
+`shift >= nbits` → `bitmap_zero()` at the top of
+`__bitmap_shift_right()`, `lib/bitmap.c`; design/record in
+`findings5/fix-bitmap-patch.md`) and
+`patches/lib-rslib-prim-fix.patch` (reject `gcd(prim, nn) != 1`
+with `NULL` in `init_rs_internal()` before taking `rslistlock`,
+`lib/reed_solomon/reed_solomon.c`; record in
+`findings5/fix-rslib-patch.md`). Harness record:
+`findings5/fix-lib-harness.md`.
+
+**Bitmap test (`patches/lib-bitmap-shift-test.patch`, new KUnit
+suite `bitmap_shift` in `lib/tests/bitmap_shift_kunit.c`):**
+`lib/test_bitmap.c` (`CONFIG_TEST_BITMAP`) is a kselftest module
+in this tree, not KUnit, so — mirroring the sbitmap wiring — the
+patch adds `CONFIG_BITMAP_SHIFT_KUNIT_TEST` (`lib/Kconfig.debug`)
+plus a `lib/tests/Makefile` entry. The oversized case (first in
+the suite) calls `bitmap_shift_right()`/`__bitmap_shift_right()`
+with **runtime** `nbits=64, shift=128` on a filled source and
+expects an all-zero dst (documented `*dst = *src >> n`
+semantics). Runtime matters: `bitmap_shift_right()` is
+`__always_inline` with a `small_const_nbits()` fast path
+(`include/linux/bitmap.h:583`), so the values reach the code
+through a `__noinline` helper — a compile-time-constant `nbits`
+would take the inline `>> shift` path and never exercise the
+bug. On baseline the wild `memset(&dst[2^32-1], …)` faults and
+panics mid-case (KTAP incomplete).
+
+**Rslib test (`patches/lib-rslib-prim-test.patch`, new KUnit
+suite `rslib_prim` in `lib/reed_solomon/rslib_prim_kunit.c`):**
+the existing `lib/reed_solomon/test_rslib.c`
+(`CONFIG_REED_SOLOMON_TEST`) is a boot selftest module running
+heavy random trials from `module_init()` — a hang there cannot
+be reported per-case — so the patch adds
+`CONFIG_REED_SOLOMON_PRIM_KUNIT_TEST` (selects `REED_SOLOMON`)
+wired in `lib/reed_solomon/Makefile`. The hang case runs
+`init_rs_gfp(8, 0x11d, 0, 5, 2, GFP_KERNEL)` (exact params from
+the fix report; `gcd(5, 255) = 5`) in a kthread with a 3 s
+`wait_for_completion_timeout()`. Baseline: the kthread spins in
+`codec_init()` holding `rslistlock` (`reed_solomon.c:241,266`
+vs unlock `:272`); the case emits `hang detected`, `KUNIT_FAIL`s,
+and deliberately leaks the worker + thread (freeing the worker
+or `kthread_stop()` could never complete — the thread never
+exits). The guest finishes on the other vCPU: the legs run the
+default `QEMU_SMP=2`, which is essential — on a single CPU a
+voluntary-preemption kernel schedule might never run the
+timeout path. A coprime case (`prim=11`, `gcd(11,255)=1`) runs
+**first** and must return a codec: it catches an always-`NULL`
+regression, and it must run first because the leaked thread
+would block it forever on baseline. Patched: `NULL` promptly,
+case passes.
+
+**Guest/checker:** both drivers use the default minimal
+finisher (`repro-sbitmap-kunit.sh` via the `make-initramfs.sh`
+default — no helper, image, or cmdline tokens; no
+`make-initramfs.sh` change was needed). New `check-log.sh`
+modes: `expect-bitmap-crash` (baseline: `# Subtest: bitmap_shift`
++ BUG header + co-located RIP `__bitmap_shift_right|memset…`
+within 30 lines + `Kernel panic`, and no suite-ok line — a
+clean kernel fails this mode), `expect-bitmap-pass` /
+`expect-rslib-pass` (full all-ok KTAP for the suite + done, no
+BUG/panic/hang line), and `expect-rslib-hang` (baseline:
+`hang detected` + ≥1 `rslib_prim` `not ok` + ≥1 `ok` + done).
+
+**Kernel config (asserted `=y`):** bitmap — `KUNIT`,
+`BITMAP_SHIFT_KUNIT_TEST` (bitmap core is `obj-y` always);
+rslib — `KUNIT`, `REED_SOLOMON`, `REED_SOLOMON_PRIM_KUNIT_TEST`.
+`CONFIG_TEST_BITMAP` and `CONFIG_REED_SOLOMON_TEST` are
+deliberately not enabled.
+
+Manual local run (Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=bitmap
+# baseline leg (test only; MUST panic mid-KUnit):
+APPLY_PATCH=true PATCH_FILES="lib-bitmap-shift-test.patch" \
+  bash ci/scripts/build-kernel.sh
+bash ci/scripts/make-initramfs.sh
+bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-bitmap-crash
+# patched leg: PATCH_FILES="lib-bitmap-shift-fix.patch lib-bitmap-shift-test.patch",
+# ... then check with expect-bitmap-pass. rslib likewise with
+# KPROOF_DRIVER=rslib and expect-rslib-hang / expect-rslib-pass.
 ```
 
 ## History: generic PCI BAR-bind harness

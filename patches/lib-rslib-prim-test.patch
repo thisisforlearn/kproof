@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] lib/reed_solomon: add KUnit test for non-coprime prim
+
+Add a KUnit suite for init_rs_gfp() prim validation. The
+existing lib/reed_solomon/test_rslib.c is a boot-time selftest
+module with heavy random trials in module_init(), so a hang
+there could not be reported per-case; this adds a dedicated
+suite instead (new REED_SOLOMON_PRIM_KUNIT_TEST symbol,
+mirroring that wiring).
+
+The non-coprime case (symsize=8, gfpoly=0x11d, fcr=0, prim=5,
+nroots=2; gcd(5, 255)=5) runs in a kthread waited on with a
+3-second completion timeout. On unfixed code the kthread
+spins forever in codec_init() holding rslistlock: the test
+reports the hang, leaks the worker (and thread) deliberately
+-- freeing the worker or kthread_stop() could never complete
+-- and the guest finishes on another CPU. On fixed code
+init_rs_gfp() returns NULL promptly and the case passes. A
+coprime case (prim=11) runs first and must keep returning a
+codec, so an always-NULL regression is caught; it must also
+run first because the leaked thread would block it forever
+on unfixed code.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+diff --git a/lib/Kconfig.debug b/lib/Kconfig.debug
+index 2d22638..8328543 100644
+--- a/lib/Kconfig.debug
++++ b/lib/Kconfig.debug
+@@ -2454,6 +2454,18 @@ config REED_SOLOMON_TEST
+ 
+ 	  If unsure, say N.
+ 
++config REED_SOLOMON_PRIM_KUNIT_TEST
++	tristate "KUnit test for rslib prim validation" if !KUNIT_ALL_TESTS
++	depends on KUNIT
++	select REED_SOLOMON
++	default KUNIT_ALL_TESTS
++	help
++	  Enable this option to test that init_rs_gfp() rejects
++	  prim values with gcd(prim, nn) != 1 promptly (NULL)
++	  instead of hanging in codec_init().
++
++	  If unsure, say N.
++
+ config INTERVAL_TREE_TEST
+ 	tristate "Interval tree test"
+ 	depends on DEBUG_KERNEL
+diff --git a/lib/reed_solomon/Makefile b/lib/reed_solomon/Makefile
+index 5d4fa68..3da4252 100644
+--- a/lib/reed_solomon/Makefile
++++ b/lib/reed_solomon/Makefile
+@@ -5,3 +5,4 @@
+ 
+ obj-$(CONFIG_REED_SOLOMON) += reed_solomon.o
+ obj-$(CONFIG_REED_SOLOMON_TEST) += test_rslib.o
++obj-$(CONFIG_REED_SOLOMON_PRIM_KUNIT_TEST) += rslib_prim_kunit.o
+diff --git a/lib/reed_solomon/rslib_prim_kunit.c b/lib/reed_solomon/rslib_prim_kunit.c
+new file mode 100644
+index 0000000..0af655c
+--- /dev/null
++++ b/lib/reed_solomon/rslib_prim_kunit.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit test for rejecting non-coprime rslib prim values.
++ */
++
++#include <kunit/test.h>
++#include <linux/completion.h>
++#include <linux/kthread.h>
++#include <linux/module.h>
++#include <linux/rslib.h>
++#include <linux/slab.h>
++
++struct rslib_prim_worker {
++	struct completion done;
++	struct rs_control *rs;
++};
++
++static int rslib_prim_init_worker(void *data)
++{
++	struct rslib_prim_worker *worker = data;
++
++	/*
++	 * nn = 255 for symsize 8 and gcd(prim=5, 255) = 5, so
++	 * codec_init()'s prim-th-root search can never terminate
++	 * on unfixed code.
++	 */
++	worker->rs = init_rs_gfp(8, 0x11d, 0, 5, 2, GFP_KERNEL);
++	complete(&worker->done);
++	return 0;
++}
++
++static void rslib_prim_coprime_ok(struct kunit *test)
++{
++	struct rs_control *rs;
++
++	/* gcd(11, 255) == 1: this valid prim must keep working. */
++	rs = init_rs_gfp(8, 0x11d, 0, 11, 2, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, rs);
++	free_rs(rs);
++}
++
++static void rslib_prim_hang_rejected(struct kunit *test)
++{
++	struct rslib_prim_worker *worker;
++	struct task_struct *task;
++	unsigned long completed;
++
++	/*
++	 * Deliberately kzalloc(), not kunit_kzalloc(): on the
++	 * timeout path below the worker is leaked on purpose.
++	 * The spinning kthread still references it (and holds
++	 * rslistlock inside init_rs_internal()), so freeing it
++	 * or calling kthread_stop() would never be reached --
++	 * stop blocks forever on a thread that never exits.
++	 */
++	worker = kzalloc_obj(*worker, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, worker);
++	init_completion(&worker->done);
++
++	task = kthread_run(rslib_prim_init_worker, worker,
++			   "rslib_prim_hang");
++	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
++
++	completed = wait_for_completion_timeout(&worker->done, 3 * HZ);
++	if (!completed) {
++		kunit_info(test, "init_rs_gfp(prim=5) did not return in 3s: hang detected\n");
++		KUNIT_FAIL(test,
++			   "init_rs_gfp with prim=5 (gcd(5, 255)=5) hung instead of returning NULL");
++		return;
++	}
++
++	KUNIT_EXPECT_NULL(test, worker->rs);
++	if (worker->rs)
++		free_rs(worker->rs);
++	kfree(worker);
++}
++
++static struct kunit_case rslib_prim_test_cases[] = {
++	/*
++	 * The coprime case must run first: if the hang case ran
++	 * first on unfixed code, its leaked thread would hold
++	 * rslistlock forever and this case would block for good.
++	 */
++	KUNIT_CASE(rslib_prim_coprime_ok),
++	KUNIT_CASE(rslib_prim_hang_rejected),
++	{}
++};
++
++static struct kunit_suite rslib_prim_test_suite = {
++	.name = "rslib_prim",
++	.test_cases = rslib_prim_test_cases,
++};
++
++kunit_test_suite(rslib_prim_test_suite);
++
++MODULE_DESCRIPTION("KUnit test for rslib prim validation");
++MODULE_LICENSE("GPL");
