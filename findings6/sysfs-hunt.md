@@ -69,6 +69,17 @@ The file is mode 0444, so the *triggering read* needs no privilege:
 `cat /sys/module/snd_usb_audio/parameters/quirk_alias` (any user) after the
 privileged module load. Same pattern: `id`/`delayed_register` charp[32].
 
+A systematic scan of all in-tree `module_param_array(..., charp, NULL, <readable>)`
+instances confirms this is not driver-specific: ~100 such arrays, almost all
+`charp[SNDRV_CARDS]` with `num == NULL` and perm 0444 — e.g. `sound/core/init.c`
+(`slots`), `sound/hda/controllers/intel.c` (`id`/`model`/`patch`),
+`sound/pci/ice1712/ice1712.c` (`model`), `sound/usb/caiaq/device.c`,
+`sound/usb/usx2y/*`, `drivers/hid/hid-prodikeys.c`, `sound/drivers/{aloop,dummy,virmidi}.c`
+— plus s390 `dasd`. Any of them loaded as a module with long opts values reaches
+the same unbounded aggregation; `snd-usb-audio` is just the cleanest example.
+(Scan performed read-only over the tree; regex over `module_param_array*` +
+`char *name[...]` declarations, `num==NULL`, perm != 0.)
+
 Secondary instance: s390 `dasd[256]` charp, `S_IRUGO`
 (drivers/s390/block/dasd_devmap.c:80-81). The legacy built-in `__setup("dasd=")`
 path (:107-125) stores pointers into the command line with **no** 1024-char cap;
