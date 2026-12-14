@@ -486,6 +486,14 @@ case "$KPROOF_DRIVER" in
             fi
         done
         sed -i '/depends on BROKEN/d' lib/Kconfig.ubsan
+        # ignore-overflow-pattern (run 49291741845): baseline reached
+        # companion_store (rc=1, no patched reject) yet printed no
+        # negation report -- clang's ignore-overflow-pattern=all
+        # suppresses the `-portnum` negation idiom. Drop the flag
+        # line in this CI clone only so signed-integer-overflow
+        # reports it; other INTEGER_WRAP reports are boot noise the
+        # checker scopes out by file:line.
+        sed -i '/ignore-overflow-pattern/d' scripts/Makefile.ubsan
         scripts/config --file "$CONFIG" \
             -e USB \
             -e USB_PCI \
