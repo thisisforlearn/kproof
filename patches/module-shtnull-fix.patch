@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: module: validate sh_name for SHT_NULL sections too
+
+elf_validity_cache_secstrings() skips the sh_name bounds
+check for every SHT_NULL section:
+
+	if (shdr->sh_type == SHT_NULL)
+		continue;
+
+That skip is only safe for section 0. A crafted ET_REL module
+may add further SHT_NULL sections (i >= 1) with an arbitrary
+sh_name. Those offsets are then dereferenced unchecked, e.g.
+in find_any_unique_sec() via
+
+	strcmp(info->secstrings + info->sechdrs[i].sh_name, name)
+
+reached from elf_validity_cache_index_info() while looking
+for ".modinfo", and similarly in find_sec(), find_any_sec(),
+__layout_sections(), move_module(), module_cfi_finalize()
+and other secstrings + sh_name consumers. With
+CAP_SYS_MODULE, a crafted ELF passed to finit_module() can
+thus make the kernel read (strcmp) far outside the section
+name string table.
+
+Validate sh_name against the section name string table size
+for every section, including SHT_NULL ones, in the existing
+validation loop in elf_validity_cache_secstrings(). This is
+the one place that runs before any secstrings consumer and
+where non-NULL sections are already checked, returning
+-ENOEXEC on failure. Valid modules are unaffected: section 0
+has sh_name 0, and the string table is already required to
+be non-empty and NUL-terminated above.
+
+Fixing only find_any_unique_sec() would leave the other
+secstrings + sh_name consumers still reachable with the
+unchecked offset.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/kernel/module/main.c b/kernel/module/main.c
+index 34e0204..f9d3274 100644
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -2072,9 +2072,6 @@ static int elf_validity_cache_secstrings(struct load_info *info)
+ 
+ 	for (i = 0; i < info->hdr->e_shnum; i++) {
+ 		shdr = &info->sechdrs[i];
+-		/* SHT_NULL means sh_name has an undefined value */
+-		if (shdr->sh_type == SHT_NULL)
+-			continue;
+ 		if (shdr->sh_name >= strhdr->sh_size) {
+ 			pr_err("Invalid ELF section name in module (section %u type %u)\n",
+ 			       i, shdr->sh_type);

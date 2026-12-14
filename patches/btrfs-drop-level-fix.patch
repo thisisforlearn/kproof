@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: btrfs: tree-checker: reject root items with drop_level exceeding root level
+
+check_root_item() only bounds drop_level by BTRFS_MAX_LEVEL and,
+since the CVE-2026-43046 fix, rejects a non-zero drop_progress
+with drop_level == 0.  It never compares drop_level against the
+root's own level, so a crafted root item with level 0,
+drop_level 1 and drop_progress.objectid != 0 passes the checker
+on every leaf read.
+
+Both consumers of a saved drop checkpoint assume drop_level is a
+level present in the tree:
+
+- merge_reloc_root() sets path->lowest_level = drop_level and
+  searches the reloc tree.  On a level-0 tree btrfs_search_slot()
+  stops at the leaf before the lowest_level check, leaving
+  path->nodes[drop_level] NULL, and the following
+  btrfs_node_key_to_cpu() on that node dereferences NULL.  This is
+  reached at mount time via btrfs_recover_relocation() ->
+  merge_reloc_roots().
+
+- btrfs_drop_snapshot() restarts from the tree root and decrements
+  the level until it equals drop_level.  With drop_level above the
+  root level it never matches, the level underflows to -1, and
+  path->nodes[-1] / path->slots[-1] are dereferenced.  Dead roots
+  are queued at mount and dropped by the cleaner.
+
+Reject drop_level > btrfs_root_level() when drop_progress is
+non-zero, mirroring the existing -EUCLEAN checks in
+check_root_item().  drop_level == root level remains valid, as a
+checkpoint can be recorded at the root node itself, and both
+consumers only consult drop_level when drop_progress.objectid is
+non-zero (writers clear it to 0 together with drop_progress), so
+gating on drop_progress matches the existing drop_level == 0 check.
+
+This complements the CVE-2026-43046 fix for the zero case, which
+is already in this tree, by covering the opposite bound.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+diff --git a/fs/btrfs/tree-checker.c b/fs/btrfs/tree-checker.c
+index a2aa401..5182ea5 100644
+--- a/fs/btrfs/tree-checker.c
++++ b/fs/btrfs/tree-checker.c
+@@ -1422,6 +1422,16 @@ static int check_root_item(struct extent_buffer *leaf, struct btrfs_key *key,
+ 	 * stage).  A zero drop_level combined with a non-zero drop_progress
+ 	 * objectid indicates on-disk corruption and would cause a BUG_ON in
+ 	 * merge_reloc_root() and btrfs_drop_snapshot() at mount time.
++	 *
++	 * drop_level must also not exceed the root level: both consumers use
++	 * it directly as a btrfs_path level, and a level above the tree root
++	 * is never populated by a search.  That assumption is already violated
++	 * by a drop_level greater than the root level, leading to a NULL
++	 * dereference in merge_reloc_root() (path->nodes[drop_level] is NULL)
++	 * and an out-of-bounds path access in btrfs_drop_snapshot() (the
++	 * restart loop decrements past level 0 looking for drop_level).
++	 * drop_level == root level is valid: a checkpoint can be recorded
++	 * at the root node itself.
+ 	 */
+ 	if (unlikely(btrfs_disk_key_objectid(&ri.drop_progress) != 0 &&
+ 		     btrfs_root_drop_level(&ri) == 0)) {
+@@ -1430,6 +1440,14 @@ static int check_root_item(struct extent_buffer *leaf, struct btrfs_key *key,
+ 			    btrfs_disk_key_objectid(&ri.drop_progress));
+ 		return -EUCLEAN;
+ 	}
++	if (unlikely(btrfs_disk_key_objectid(&ri.drop_progress) != 0 &&
++		     btrfs_root_drop_level(&ri) > btrfs_root_level(&ri))) {
++		generic_err(leaf, slot,
++			    "invalid root drop_level %u greater than root level %u",
++			    btrfs_root_drop_level(&ri),
++			    btrfs_root_level(&ri));
++		return -EUCLEAN;
++	}
+ 
+ 	/* Flags check */
+ 	if (unlikely(btrfs_root_flags(&ri) & ~valid_root_flags)) {
