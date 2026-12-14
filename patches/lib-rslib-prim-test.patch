@@ -12,12 +12,15 @@ mirroring that wiring).
 
 The non-coprime case (symsize=8, gfpoly=0x11d, fcr=0, prim=5,
 nroots=2; gcd(5, 255)=5) runs in a kthread waited on with a
-3-second completion timeout. On unfixed code the kthread
-spins forever in codec_init() holding rslistlock: the test
-reports the hang, leaks the worker (and thread) deliberately
--- freeing the worker or kthread_stop() could never complete
--- and the guest finishes on another CPU. On fixed code
-init_rs_gfp() returns NULL promptly and the case passes. A
+3-second completion timeout. On unfixed code the codec_init()
+search has no valid termination: it either spins in the
+kthread (reported via the timeout) or terminates only via
+signed-overflow wraparound returning a bogus non-NULL codec;
+either way the case fails. The timeout path leaks the worker
+(and thread) deliberately -- freeing the worker or
+kthread_stop() could never complete -- and the guest finishes
+on another CPU. On fixed code init_rs_gfp() returns NULL
+promptly and the case passes. A
 coprime case (prim=11) runs first and must keep returning a
 codec, so an always-NULL regression is caught; it must also
 run first because the leaked thread would block it forever
@@ -86,8 +89,9 @@ index 0000000..0af655c
 +
 +	/*
 +	 * nn = 255 for symsize 8 and gcd(prim=5, 255) = 5, so
-+	 * codec_init()'s prim-th-root search can never terminate
-+	 * on unfixed code.
++	 * codec_init()'s prim-th-root search has no valid
++	 * termination on unfixed code: it can only end via
++	 * signed-overflow wraparound with a garbage iprim.
 +	 */
 +	worker->rs = init_rs_gfp(8, 0x11d, 0, 5, 2, GFP_KERNEL);
 +	complete(&worker->done);

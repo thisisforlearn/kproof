@@ -78,7 +78,7 @@ index 0000000..4dc7b2c
 + * helper keeps it a runtime value, so the out-of-line
 + * __bitmap_shift_right() path is the one exercised.
 + */
-+static __noinline void bitmap_shift_right_runtime(unsigned long *dst,
++static noinline void bitmap_shift_right_runtime(unsigned long *dst,
 +						  const unsigned long *src,
 +						  unsigned int shift,
 +						  unsigned int nbits)

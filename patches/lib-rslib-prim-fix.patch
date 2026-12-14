@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Vaibhav Agarwal <contectforbusiness@proton.me>
 Date: Mon, 14 Dec 2026 12:00:00 +0000
-Subject: lib/reed_solomon: reject primitive polynomials that hang init_rs_gfp
+Subject: lib/reed_solomon: reject non-coprime prim in init_rs_gfp
 
 codec_init() computes rs->iprim, the prim-th root of 1 in index
 form used by the decoder, by searching for the first iprim of
@@ -11,14 +11,17 @@ multiple that makes iprim / prim the inverse of prim modulo nn,
 i.e. it requires the prim-th power of the generator element to
 remain primitive.
 
-For gcd(prim, nn) > 1 the search cannot terminate. Every step
-adds a multiple of gcd(prim, nn), so iprim stays congruent to 1
-modulo that gcd and can never become 0 modulo prim. Example:
-init_rs_gfp(8, 0x11d, 0, 5, 2, GFP_KERNEL) passes the existing
-range checks (nn = 255), and iprim % 5 stays 1 forever. The loop
-runs in codec_init() under rslistlock, which init_rs_internal()
-takes before calling codec_init(), so it also blocks every
-later init_rs()/free_rs() user of the lock.
+For gcd(prim, nn) > 1 no term of the search is ever
+divisible by prim: every step adds a multiple of
+gcd(prim, nn), so iprim stays congruent to 1 modulo that
+gcd. Example: init_rs_gfp(8, 0x11d, 0, 5, 2, GFP_KERNEL)
+passes the existing range checks (nn = 255) and iprim % 5
+stays 1. The loop then only terminates when iprim
+overflows signed int -- undefined behavior -- after
+roughly 2^31 / nn iterations under rslistlock, and yields
+a garbage iprim from which codec_init() builds a bogus
+codec instead of failing. For other parameter values the
+spin before the overflow can be far longer.
 
 Reject such prim values in the existing sanity checks of
 init_rs_internal(), before allocating or taking rslistlock,

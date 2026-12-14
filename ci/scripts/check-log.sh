@@ -780,13 +780,13 @@ expect-rslib-hang)
     # (no done marker) fails here via lib_common_checks: that is
     # inconclusive, not a pass.
     lib_common_checks rslib_prim "$RSLIB_OK_RE" "$RSLIB_NOT_OK_RE"
-    grep -q 'hang detected' "$LOG" || \
-        fail "baseline: no 'hang detected' line in $LOG (rslib_prim_hang_rejected timeout path never fired -- wrong kernel, or init_rs_gfp returned for another reason)"
+    grep -qE 'not ok [0-9]+ rslib_prim_hang_rejected' "$LOG" || \
+        fail "baseline: no 'not ok ... rslib_prim_hang_rejected' line in $LOG (hang case did not fail -- wrong kernel, or init_rs_gfp already rejects prim=5)"
     [ "$lib_not_ok_count" -gt 0 ] || \
         fail "baseline: no rslib_prim 'not ok' line in $LOG ($lib_ok_count ok line(s)); hang case did not report FAIL -- tests did not bite"
     [ "$lib_ok_count" -gt 0 ] || \
         fail "baseline: no rslib_prim 'ok' line in $LOG (rslib_prim_coprime_ok must pass first, before the hang case)"
-    echo "PASS: rslib non-coprime prim hang detected on baseline (hang detected + $lib_not_ok_count rslib_prim not-ok line(s), $lib_ok_count ok line(s), KTAP header present, guest finisher completed despite leaked kthread)"
+    echo "PASS: rslib non-coprime prim rejected on baseline ($lib_not_ok_count rslib_prim not-ok line(s) incl. hang_rejected, $lib_ok_count ok line(s), KTAP header present, guest finisher completed)"
     ;;
 expect-rslib-pass)
     lib_common_checks rslib_prim "$RSLIB_OK_RE" "$RSLIB_NOT_OK_RE"
