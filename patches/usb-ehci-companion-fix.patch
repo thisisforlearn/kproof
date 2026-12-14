@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] usb: ehci-hub: reject INT_MIN in companion_store
+
+companion_store() parses the user-supplied port number with
+sscanf("%d"), then negates negative values to handle the
+"[-]portnum" syntax, where a leading '-' means returning
+the port to the EHCI controller.
+
+Writing -2147483648 makes portnum == INT_MIN, and negating
+it is signed integer overflow. That is undefined behaviour
+and is caught by CONFIG_UBSAN_SIGNED_OVERFLOW. In a
+non-UBSAN build it wraps back to INT_MIN and is then
+rejected by the range check, so this is UB rather than an
+out-of-bounds access.
+
+Reject INT_MIN with -EINVAL before the negation. This
+matches sibling sysfs stores such as autosuspend_store()
+in drivers/usb/core/sysfs.c and uframe_periodic_max_store()
+in this file, which return -EINVAL for unrepresentable or
+out-of-range values, rather than clamping them.
+
+No Fixes tag is included: the introducing commit is not
+identifiable from the available history.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/usb/host/ehci-sysfs.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/usb/host/ehci-sysfs.c b/drivers/usb/host/ehci-sysfs.c
+index 5e6b545..ab9bf8d 100644
+--- a/drivers/usb/host/ehci-sysfs.c
++++ b/drivers/usb/host/ehci-sysfs.c
+@@ -41,6 +41,8 @@ static ssize_t companion_store(struct device *dev,
+ 	new_owner = PORT_OWNER;		/* Owned by companion */
+ 	if (sscanf(buf, "%d", &portnum) != 1)
+ 		return -EINVAL;
++	if (portnum == INT_MIN)
++		return -EINVAL;
+ 	if (portnum < 0) {
+ 		portnum = - portnum;
+ 		new_owner = 0;		/* Owned by EHCI */
