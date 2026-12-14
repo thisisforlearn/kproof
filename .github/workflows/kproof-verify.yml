@@ -396,7 +396,7 @@ jobs:
             bc bison build-essential cpio file flex kmod libelf-dev libssl-dev \
             linux-libc-dev perl qemu-system-x86 busybox-static xz-utils
           if [ "${{ matrix.driver }}" = "ehci" ]; then
-            sudo apt-get install -y --no-install-recommends clang lld
+            sudo apt-get install -y --no-install-recommends clang lld llvm
           fi
 
       - name: Prepare paths
