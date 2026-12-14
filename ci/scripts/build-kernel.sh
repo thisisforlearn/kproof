@@ -452,8 +452,12 @@ case "$KPROOF_DRIVER" in
         # already done; olddefconfig evaluates cc-option).
         # Newer clang (21 in run 49250068936) still drops the symbol:
         # at least one of its cc-option probes fails there (suspect:
-        # -fsanitize-undefined-ignore-overflow-pattern, removed in
-        # recent clang). Probe each flag with clang and delete the
+        # -fsanitize-undefined-ignore-overflow-pattern, deprecated
+        # in recent clang -- Kconfig cc-probe compiles with -Werror,
+        # so a mere deprecation warning fails it; run 49253105160
+        # confirmed a no--Werror probe passes while Kconfig drops
+        # the symbol). Probe each flag exactly like cc-probe
+        # (clang -Werror) and delete the
         # failing dep/flag lines from THIS CI tree clone only (never
         # the repo kernel tree; not part of the submission patch) so
         # the remaining sanitizers -- incl. signed-integer-overflow,
@@ -467,7 +471,7 @@ case "$KPROOF_DRIVER" in
             "-fsanitize=implicit-signed-integer-truncation" \
             "-fsanitize=implicit-unsigned-integer-truncation" \
             "-fsanitize-ignorelist=/dev/null"; do
-            if ! clang "$flag" -c -x c /dev/null -o /dev/null 2>/dev/null; then
+            if ! clang -Werror "$flag" -c -x c /dev/null -o /dev/null 2>/dev/null; then
                 echo "::warning::ehci: clang rejects $flag; dropping its Kconfig/Makefile.ubsan lines in CI tree"
                 key="${flag%%=*}"
                 sed -i "\|$key|d" lib/Kconfig.ubsan scripts/Makefile.ubsan
