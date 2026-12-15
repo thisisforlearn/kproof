@@ -169,13 +169,41 @@ name: kproof kernel verify
 # as on the sbitmap legs. Kernel built with COMMON_CLK=y +
 # KUNIT=y + CLK_KUNIT_TEST=y. See findings6/fix-clk.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk} x {baseline, patched} = 20 jobs
+# led (driver=led; patches/led-null-parent-fix.patch with its KUnit
+# tests patches/led-null-parent-test.patch, suite "led" in the
+# existing drivers/leds/led-test.c):
+#   baseline (test patch ONLY): led_test_class_null_parent_get
+#            dereferences dev->parent->driver in led_module_get()
+#            for a NULL-parent LED and panics mid-KUnit (checker
+#            mode expect-led-crash: KTAP header + pre-existing
+#            cases ok + BUG + co-located RIP + Kernel panic).
+#   patched  (fix patch THEN test patch): suite passes all-ok
+#            (checker mode expect-led-pass).
+# Guest driver: the default minimal finisher, as on the sbitmap
+# legs. Kernel built with NEW_LEDS=y + LEDS_CLASS=y + KUNIT=y +
+# LEDS_KUNIT_TEST=y. See findings7/fix-led.md.
+#
+# ipc (driver=ipc; patches/ipc-sem-undo-ns-fix.patch, key sem_undo
+# by (ipc_namespace, semid) in ipc/sem.c):
+#   baseline (NO patch): the static trigger's variant A sequence
+#            leaves A sem0=1, B sem0=4 (A's undo applied in B; checker
+#            mode expect-ipc-crash), and/or variant B hits a KASAN
+#            slab-out-of-bounds in perform_atomic_semop/exit_sem.
+#   patched  (fix patch): variant A reads {A=0, B=5}, variant B is
+#            clean, guest done (checker mode expect-ipc-clean).
+# Guest driver: ci/scripts/repro-ipc.sh + trigger
+# ci/guest/ipc_semundo_trigger.c (compiled -static below). Kernel
+# built with SYSVIPC=y + IPC_NS=y + USER_NS=y + KASAN/KASAN_GENERIC=y.
+# A semid-collision failure (helper INCONCLUSIVE marker) fails BOTH
+# modes by design. See findings7/fix-ipc-harness.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk,led,ipc} x {baseline, patched} = 24 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
 # actually applied by build-kernel.sh is the matrix `patch_files`
 # string, passed as PATCH_FILES, gated by the matrix
-# `build_apply_patch` env value: sbitmap/bitmap/rslib/clk legs always apply (the
+# `build_apply_patch` env value: sbitmap/bitmap/rslib/clk/led legs always apply (the
 # baseline leg applies the test patch alone; order matters on the
 # patched leg: fix first, tests second), the selinux baseline leg
 # applies NOTHING (build_apply_patch=false, patch_files=""), and the
@@ -416,6 +444,40 @@ jobs:
             apply_patch: true
             build_apply_patch: "true"
             patch_files: "clk-rate-range-fix.patch clk-rate-range-test.patch"
+          # driver=led, two legs (KUnit suite "led" in the
+          # existing drivers/leds/led-test.c; fix
+          # patches/led-null-parent-fix.patch, tests
+          # patches/led-null-parent-test.patch). Same shape as
+          # sbitmap/bitmap/rslib/clk: build_apply_patch=true on
+          # both legs (baseline = test patch alone; patched = fix
+          # THEN test, order matters).
+          #   baseline: apply_patch=false -> expect-led-crash
+          #   patched:  apply_patch=true  -> expect-led-pass
+          - driver: led
+            apply_patch: false
+            build_apply_patch: "true"
+            patch_files: "led-null-parent-test.patch"
+          - driver: led
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "led-null-parent-fix.patch led-null-parent-test.patch"
+          # driver=ipc, two legs (no test patch exists; the static
+          # trigger's variant A values + variant B KASAN report are
+          # the proof).
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-ipc-crash
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=ipc fix alone
+          #             -> expect-ipc-clean
+          - driver: ipc
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+          - driver: ipc
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "ipc-sem-undo-ns-fix.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -517,7 +579,7 @@ jobs:
         env:
           KPROOF_DRIVER: ${{ matrix.driver }}
           # APPLY_PATCH comes from the matrix build_apply_patch:
-          # sbitmap/bitmap/rslib/clk legs are always "true" (baseline applies the
+          # sbitmap/bitmap/rslib/clk/led legs are always "true" (baseline applies the
           # test patch alone), the selinux baseline leg is "false"
           # with an empty PATCH_FILES (applies nothing, no
           # zero-patch guard trip), the selinux patched leg is
@@ -533,7 +595,12 @@ jobs:
           # the same shape (patched "true" with
           # usb-ehci-companion-fix.patch alone); the clk legs follow
           # the sbitmap shape (both "true", baseline = test patch
-          # alone, patched = fix THEN test). matrix.apply_patch above is
+          # alone, patched = fix THEN test); the led legs follow
+          # the same shape (both "true", baseline = test patch
+          # alone, patched = fix THEN test); the ipc legs follow
+          # the selinux shape (baseline "false"/empty, patched
+          # "true" with ipc-sem-undo-ns-fix.patch alone).
+          # matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
           # ordered list build-kernel.sh applies.
@@ -609,6 +676,25 @@ jobs:
           ls -l "$RUNNER_TEMP/ehci_write"
           file "$RUNNER_TEMP/ehci_write" | grep -qi 'statically linked'
           "$RUNNER_TEMP/ehci_write" 2>&1 | grep -q 'usage: ehci_write'
+
+      # Static sem_undo trigger (ipc legs only):
+      # ci/guest/ipc_semundo_trigger.c implements the report's
+      # variant A semantic sequence (primary oracle) and, after
+      # variant A has reported, variant B (KASAN oracle) as a second
+      # independent actor phase. Compiled -static because the
+      # initramfs guest has no libc; packed as /ipc_semundo_trigger
+      # via REPRO_BINARY in the initramfs step below. The binary is
+      # NOT run on the host (it unshares namespaces and creates real
+      # semaphore sets); the file check only proves it is statically
+      # linked. Needs <sched.h> unshare() (glibc, linux-libc-dev
+      # already installed above).
+      - name: Compile IPC sem_undo trigger helper
+        if: ${{ matrix.driver == 'ipc' }}
+        run: |
+          gcc -static -O2 -Wall -Wextra \
+            -o "$RUNNER_TEMP/ipc_semundo_trigger" ci/guest/ipc_semundo_trigger.c
+          ls -l "$RUNNER_TEMP/ipc_semundo_trigger"
+          file "$RUNNER_TEMP/ipc_semundo_trigger" | grep -qi 'statically linked'
 
       # GFS2 filesystem image (gfs2 legs only): a pristine 64MiB
       # lock_nolock image, gzipped for packing as /gfs2-image.gz.
@@ -698,6 +784,16 @@ jobs:
             REPRO_BINARY="$RUNNER_TEMP/ehci_write" \
             REPRO_BINARY_DEST="ehci_write" \
             EXTRA_REQUIRED_APPLETS="setsid cat ls basename" \
+              bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "ipc" ]; then
+            # Guest driver + static sem_undo trigger
+            # (/ipc_semundo_trigger, compiled above; the generic
+            # REPRO_BINARY packing path, no make-initramfs.sh change);
+            # applets asserted are exactly what repro-ipc.sh invokes.
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-ipc.sh" \
+            REPRO_BINARY="$RUNNER_TEMP/ipc_semundo_trigger" \
+            REPRO_BINARY_DEST="ipc_semundo_trigger" \
+            EXTRA_REQUIRED_APPLETS="setsid cat" \
               bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
@@ -829,6 +925,28 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clk-pass
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-clk-fail
+            fi
+          elif [ "$JOB_DRIVER" = "led" ]; then
+            # led NULL-parent deref: baseline (test patch only)
+            # must oops/panic mid-KUnit in led_module_get (the
+            # pre-existing cases pass first); patched (fix + test)
+            # must pass the whole led suite. The guest is the
+            # default finisher on both legs.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-led-pass
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-led-crash
+            fi
+          elif [ "$JOB_DRIVER" = "ipc" ]; then
+            # ipc sem_undo namespace: baseline must show variant A
+            # {A=1,B=4} and/or the variant B KASAN report; patched
+            # must show {A=0,B=5} + variant B clean + done. A helper
+            # INCONCLUSIVE marker (semid collision failure) fails
+            # both modes inside the checker.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-ipc-clean
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-ipc-crash
             fi
           elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass

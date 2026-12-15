@@ -285,13 +285,37 @@
 #       led_test_class_null_parent_get, zero led `not ok` lines,
 #       KTAP header, guest finisher done marker, no BUG/panic.
 #
+#   IPC sem_undo namespace modes (no <rip_regex> needed; guest driver
+#   repro-ipc.sh + static trigger /ipc_semundo_trigger,
+#   ci/guest/ipc_semundo_trigger.c; findings7/fix-ipc-patch.md SS4,
+#   findings7/fix-ipc-harness.md). Shared gates (both modes, fail
+#   loud): the helper's `IPC-TRIGGER: INCONCLUSIVE` semid-mismatch
+#   marker (a != b or a < 0 -- something else created a semaphore in
+#   a fresh namespace; re-run on a fresh boot, NEVER an auto-pass in
+#   either mode) and a parseable `IPC-VARIANT-A: A=<a> B=<b>` line
+#   (last occurrence wins). The kernel KASAN signature is the anchored
+#   report header `BUG: slab-out-of-bounds in perform_atomic_semop...`
+#   or `... in exit_sem` (variant B; helper/guest prose never prints
+#   that kernel form, so it cannot false-match).
+#   expect-ipc-crash (baseline): PASS iff variant A shows the
+#       wrong-namespace apply EXACTLY {A=1, B=4} (A's adj[0]=-1 applied
+#       in B, A never undone) OR the KASAN OOB report above is present.
+#       Correct values {A=0, B=5} with no report FAIL (fix leaked in /
+#       wrong kernel). The guest done marker is NOT required (variant
+#       B baseline corruption may wedge/panic the guest after the
+#       variant A markers were already emitted).
+#   expect-ipc-clean (patched): PASS iff {A=0, B=5} AND the guest
+#       `KPROOF-REPRO: done` marker (helper rc 0) AND the variant B
+#       line is present with its correct values {A=0, B249=1,
+#       B_SEMOP_RC=0} AND no IPC KASAN report AND no Kernel panic.
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -305,14 +329,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-ipc-crash, expect-ipc-clean, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -644,6 +668,39 @@ ehci_common_checks() {
     grep -q 'KPROOF-REPRO: done' "$LOG" || \
         fail "EHCI guest never completed (no 'KPROOF-REPRO: done' marker in $LOG; UBSAN recover mode should let the guest finish on both legs -- a missing done means crash/hang before the write completed)"
     echo "EHCI evidence: attr=$(sed -n 's/.*KPROOF-REPRO: companion-attr-found path=\([^[:space:]]*\).*/\1/p' "$LOG" | tail -n 1), write rc=$ehci_write_rc"
+}
+
+# --- IPC sem_undo namespace signatures (expect-ipc-crash / clean) -------
+# Shared gates for both IPC modes (see header): the INCONCLUSIVE
+# marker fails BOTH modes (a semid collision failure proves nothing
+# about the patch -- re-run on a fresh boot); a parseable
+# IPC-VARIANT-A value line (last occurrence wins) is required before
+# any verdict. Sets ipc_a / ipc_b (variant A GETVALs) and ipc_kasan
+# (true iff the anchored kernel KASAN report header for
+# perform_atomic_semop[_slow] or exit_sem is present).
+IPC_KASAN_RE='BUG: slab-out-of-bounds in (perform_atomic_semop|exit_sem)'
+ipc_a=""
+ipc_b=""
+ipc_kasan=false
+ipc_common_checks() {
+    if grep -q 'IPC-TRIGGER: INCONCLUSIVE' "$LOG"; then
+        fail "IPC INCONCLUSIVE: helper logged a semid-collision mismatch (IPC-TRIGGER: INCONCLUSIVE present; first-set semids did not collide a==b==0 -- something else created a semaphore in a fresh namespace, or the collision assumption broke). This FAILS both modes by design: reboot fresh and re-run, never treat as a verdict"
+    fi
+    ipc_line=$( { grep 'IPC-VARIANT-A:' "$LOG" || true; } | tail -n 1)
+    [ -n "$ipc_line" ] || \
+        fail "IPC guest never reported variant A values (no 'IPC-VARIANT-A:' line in $LOG -- setup failure or guest died before the actor was reaped and both reporters ran, INCONCLUSIVE)"
+    ipc_a=$(printf '%s' "$ipc_line" | sed -n 's/.*IPC-VARIANT-A: A=\(-*[0-9][0-9]*\).*/\1/p')
+    ipc_b=$(printf '%s' "$ipc_line" | sed -n 's/.*IPC-VARIANT-A: A=[-0-9]* B=\(-*[0-9][0-9]*\).*/\1/p')
+    case "$ipc_a" in
+        ''|*[!0-9-]*|'-') fail "IPC variant A line unparseable for A (line: $ipc_line)" ;;
+    esac
+    case "$ipc_b" in
+        ''|*[!0-9-]*|'-') fail "IPC variant A line unparseable for B (line: $ipc_line)" ;;
+    esac
+    if grep -qE "$IPC_KASAN_RE" "$LOG"; then
+        ipc_kasan=true
+    fi
+    echo "IPC evidence: variant A values A=$ipc_a B=$ipc_b (correct={0,5}, baseline-buggy={1,4}), variant B sanitizer report present=$ipc_kasan"
 }
 
 case "$MODE" in
@@ -1007,7 +1064,51 @@ expect-ehci-clean)
         fail "patched leg: companion write errno text is not 'Invalid argument' (errno=[$ehci_write_errno], rc=$ehci_write_rc) -- the -EINVAL reject did not happen (wrong kernel, or write never reached companion_store)"
     echo "PASS: EHCI companion_store rejects INT_MIN on patched kernel (attr found, write rc=$ehci_write_rc nonzero, guest done, no ehci-sysfs UBSAN report)"
     ;;
+expect-ipc-crash)
+    ipc_common_checks
+    # Baseline signature (either oracle): variant A wrong-namespace
+    # values EXACTLY {A=1,B=4}, OR the variant B KASAN OOB report.
+    # The guest done marker is NOT required: variant B runs after
+    # variant A reported, and baseline corruption there may wedge or
+    # panic the guest -- the variant A line / KASAN header already
+    # printed are the verdict. Correct {0,5} with no report FAILS
+    # (fix leaked in / wrong kernel).
+    if [ "$ipc_a" -eq 1 ] && [ "$ipc_b" -eq 4 ]; then
+        echo "PASS: IPC sem_undo cross-namespace apply reproduced on baseline (variant A values A=1 B=4: A's adj applied in B, A never undone; sanitizer report present=$ipc_kasan)"
+    elif [ "$ipc_kasan" = true ]; then
+        echo "PASS: IPC sem_undo out-of-bounds reproduced on baseline (KASAN slab-out-of-bounds report in perform_atomic_semop/exit_sem; variant A values A=$ipc_a B=$ipc_b)"
+    else
+        fail "baseline: neither variant A wrong-namespace values {A=1,B=4} nor a KASAN slab-out-of-bounds report in perform_atomic_semop/exit_sem (values A=$ipc_a B=$ipc_b -- correct {0,5} means the fix leaked in or the wrong kernel booted; anything else means the sequence did not run as designed)"
+    fi
+    ;;
+expect-ipc-clean)
+    ipc_common_checks
+    # Patched kernel: variant A correct, the whole helper run
+    # completed (guest done, which the guest prints only on helper
+    # rc 0), variant B values correct with its semop succeeding, and
+    # no sanitizer report / panic anywhere.
+    [ "$ipc_a" -eq 0 ] && [ "$ipc_b" -eq 5 ] || \
+        fail "patched kernel: variant A values A=$ipc_a B=$ipc_b, expected correct {A=0,B=5} (undo applied in its own namespace, B untouched)"
+    grep -q 'KPROOF-REPRO: done' "$LOG" || \
+        fail "patched leg: no 'KPROOF-REPRO: done' marker in $LOG (helper did not complete both phases; correct variant A values alone prove nothing)"
+    ipc_bline=$( { grep 'IPC-VARIANT-B:' "$LOG" || true; } | tail -n 1)
+    [ -n "$ipc_bline" ] || \
+        fail "patched leg: no 'IPC-VARIANT-B:' line in $LOG (variant B never ran -- helper incomplete despite done marker?)"
+    ipc_b_a=$(printf '%s' "$ipc_bline" | sed -n 's/.*IPC-VARIANT-B: A=\(-*[0-9][0-9]*\).*/\1/p')
+    ipc_b_b249=$(printf '%s' "$ipc_bline" | sed -n 's/.*IPC-VARIANT-B: A=[-0-9]* B249=\(-*[0-9][0-9]*\).*/\1/p')
+    ipc_b_rc=$(printf '%s' "$ipc_bline" | sed -n 's/.*B_SEMOP_RC=\(-*[0-9][0-9]*\).*/\1/p')
+    [ -n "$ipc_b_a" ] && [ -n "$ipc_b_b249" ] && [ -n "$ipc_b_rc" ] || \
+        fail "patched leg: variant B line unparseable (line: $ipc_bline)"
+    [ "$ipc_b_a" -eq 0 ] && [ "$ipc_b_b249" -eq 1 ] && [ "$ipc_b_rc" -eq 0 ] || \
+        fail "patched kernel: variant B values A=$ipc_b_a B249=$ipc_b_b249 B_SEMOP_RC=$ipc_b_rc, expected {A=0,B249=1,rc=0} (fresh 250-slot undo for B2; A2 adj applied in A2, B2 adj in B2)"
+    [ "$ipc_kasan" = false ] || \
+        fail "patched kernel still reports a sanitizer out-of-bounds in perform_atomic_semop/exit_sem (see log tail above)"
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    echo "PASS: IPC sem_undo keyed by namespace on patched kernel (variant A {A=0,B=5}, variant B {A=0,B249=1,rc=0}, guest done, no sanitizer report)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-ipc-crash, expect-ipc-clean, expect-crash or expect-clean)"
     ;;
 esac

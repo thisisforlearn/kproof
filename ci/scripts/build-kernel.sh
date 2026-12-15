@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
 # m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
-# gpio-merrifield, bitmap, rslib, ehci, clk, led; see
+# gpio-merrifield, bitmap, rslib, ehci, clk, led, ipc; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
@@ -20,7 +20,7 @@
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk | led
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk | led | ipc
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -62,12 +62,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc)" >&2
         exit 1
         ;;
 esac
@@ -304,6 +304,19 @@ CONFIG="$BUILD_DIR/.config"
 #     patches/led-null-parent-test.patch) run at boot before /init
 #     so their KTAP (patched) or the NULL-deref oops (baseline)
 #     reaches the serial log first.
+#   ipc: SYSVIPC (init/Kconfig:275, bool, no deps; already =y in
+#     x86_64_defconfig:2) forced =y anyway. IPC_NS (init/Kconfig:1235,
+#     depends on SYSVIPC || POSIX_MQUEUE, default y) forced =y: without
+#     it the (ns, semid) keying is a no-op and unshare(CLONE_NEWIPC)
+#     fails. There is NO CONFIG_COMMON_IPC symbol in this tree (grep
+#     init/Kconfig: no match -- the name is a confusion with
+#     COMMON_CLK). USER_NS (init/Kconfig:1243, default n) forced =y:
+#     the actor's unshare(CLONE_NEWUSER) + parent-written maps are
+#     the report's SS4 pattern. KASAN + KASAN_GENERIC forced =y for
+#     variant B (lib/Kconfig.kasan:46,89; menuconfig depends on
+#     HAVE_ARCH_KASAN -- arch/x86/Kconfig:197 selects it on X86_64 --
+#     && SYSFS && !SLUB_TINY, so SYSFS is forced and SLUB_TINY
+#     disabled; KASAN_GENERIC selects SLUB_DEBUG). All asserted =y.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -572,6 +585,23 @@ case "$KPROOF_DRIVER" in
             -e KUNIT \
             -e LEDS_KUNIT_TEST
         ASSERT_SYMBOLS="CONFIG_NEW_LEDS CONFIG_LEDS_CLASS CONFIG_KUNIT CONFIG_LEDS_KUNIT_TEST"
+        ;;
+    ipc)
+        # Built-in only (=y, never =m): the guest loads no modules and
+        # the static trigger needs SysV IPC + IPC namespaces + user
+        # namespaces at runtime. KASAN_GENERIC (the choice default,
+        # selected SLUB_DEBUG) instruments variant B's out-of-bounds
+        # semadj[249] access; SYSFS + SLUB_TINY-off are its menuconfig
+        # deps (lib/Kconfig.kasan:52). See the chain comment above.
+        scripts/config --file "$CONFIG" \
+            -e SYSVIPC \
+            -e IPC_NS \
+            -e USER_NS \
+            -e SYSFS \
+            -e KASAN \
+            -e KASAN_GENERIC \
+            -d SLUB_TINY
+        ASSERT_SYMBOLS="CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_USER_NS CONFIG_KASAN CONFIG_KASAN_GENERIC"
         ;;
 esac
 
