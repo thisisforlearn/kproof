@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] HID: fix signed overflow in hid_array_value_is_valid()
+
+hid_array_value_is_valid() verifies that an array-field value is
+within the field's logical range and that (value - min) can be
+used as an index into the usage array. Both operands are __s32,
+and min is taken from the report descriptor.
+
+With logical_minimum == INT_MIN, logical_maximum == INT_MAX and
+an array value of INT_MAX, the first two comparisons pass but
+INT_MAX - INT_MIN is not representable in __s32. Evaluating it
+is signed integer overflow (undefined behaviour), reported by
+UBSAN as "signed integer overflow". Anyone able to create a
+uhid device can supply both the descriptor (UHID_CREATE2) and
+the triggering report (UHID_INPUT2).
+
+Do the subtraction in u32 instead. The value >= min check has
+already passed when the third operand is evaluated, so the
+exact difference lies in [0, 2^32 - 1] and fits u32 without
+loss. Comparing that unsigned difference against the unsigned
+field->maxusage therefore gives the same result as the
+mathematical comparison, and this mirrors the __u32 range
+handling already used in hid_add_field() and the u32 mask
+arithmetic in __extract()/implement() in this file.
+
+All three callers reach field->usage[value - min] only after
+this helper returns true. At that point the offset is
+< field->maxusage (<= HID_MAX_USAGES), so those subtractions
+cannot overflow and need no change.
+
+No Fixes tag: the introducing commit is not identifiable from
+the available (shallow) history.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/hid/hid-core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/hid/hid-core.c b/drivers/hid/hid-core.c
+index 4a47deb..488ac67 100644
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -1599,7 +1599,7 @@ static inline int hid_array_value_is_valid(struct hid_field *field,
+ 	 */
+ 	return value >= min &&
+ 	       value <= field->logical_maximum &&
+-	       value - min < field->maxusage;
++	       (u32)value - (u32)min < field->maxusage;
+ }
+ 
+ /*
