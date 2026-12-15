@@ -31,6 +31,17 @@ No Fixes tag: this driver never validated the BAR type, and
 no introducing commit is claimed. No syzbot report exists for
 this driver; this is a proactive fix for the same pattern.
 
+Testing: reproduced in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/48752598298):
+force-binding intel_ish_ipc via driver_override to the
+ne2k_pci device 0000:00:03.0 (I/O-port BAR 0 at port 0xc000)
+page-faults in ish_hw_start (readl of IPC_REG_HOST_COMM on
+the port cookie; CR2=0x1c038 = 0xc000 + PIO_OFFSET 0x10000 +
+0x38); with this patch the probe rejects the device with
+-ENODEV and no fault. checkpatch --strict: 0 errors;
+git apply --check clean. Harness:
+https://github.com/thisisforlearn/kproof
+
 Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
 ---
  drivers/hid/intel-ish-hid/ipc/pci-ish.c | 5 +++++
