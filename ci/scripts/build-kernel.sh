@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
 # m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
-# gpio-merrifield, bitmap, rslib, ehci, clk; see
+# gpio-merrifield, bitmap, rslib, ehci, clk, led; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
@@ -12,14 +12,15 @@
 # bitmap (oversized shift_right wild memset, KUnit two-leg),
 # rslib (non-coprime prim hang, KUnit two-leg),
 # ehci (companion_store INT_MIN negation UB, UBSAN two-leg) and
-# clk (rate-range rollback, KUnit two-leg);
+# clk (rate-range rollback, KUnit two-leg),
+# led (NULL-parent led_classdev_get deref, KUnit two-leg);
 # the earlier generic BAR-bind
 # cases are kept for history and are not referenced by the workflow.
 #
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk | led
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -61,12 +62,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led)" >&2
         exit 1
         ;;
 esac
@@ -291,6 +292,18 @@ CONFIG="$BUILD_DIR/.config"
 #     clk_test binary skip without CONFIG_OF; clk-range-test does
 #     not need OF). drivers/clk/.kunitconfig likewise sets
 #     CONFIG_COMMON_CLK=y + CONFIG_CLK_KUNIT_TEST=y.
+#   led: NEW_LEDS (menuconfig bool, drivers/leds/Kconfig:15-19;
+#     gates the whole leds menu via `if NEW_LEDS` :21) forced =y --
+#     LEDS_CLASS (tristate, :23-27, inside `if NEW_LEDS`) is not
+#     enabled by x86_64 defconfig, so both must be forced explicitly.
+#     LEDS_KUNIT_TEST (tristate, :58-61, inside `if NEW_LEDS`)
+#     depends on KUNIT && LEDS_CLASS; force KUNIT + LEDS_KUNIT_TEST
+#     =y too (drivers/leds/.kunitconfig sets exactly NEW_LEDS=y +
+#     LEDS_CLASS=y + LEDS_KUNIT_TEST=y). Built-in is mandatory: the
+#     led suite cases (including the NULL-parent case added by
+#     patches/led-null-parent-test.patch) run at boot before /init
+#     so their KTAP (patched) or the NULL-deref oops (baseline)
+#     reaches the serial log first.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -544,6 +557,21 @@ case "$KPROOF_DRIVER" in
             -e KUNIT \
             -e CLK_KUNIT_TEST
         ASSERT_SYMBOLS="CONFIG_COMMON_CLK CONFIG_KUNIT CONFIG_CLK_KUNIT_TEST"
+        ;;
+    led)
+        # Built-in only (=y, never =m): the led-suite KUnit cases
+        # must run during boot initcalls so KTAP (patched) or the
+        # NULL-parent deref oops (baseline) reaches the serial log
+        # before /init (default finisher). NEW_LEDS gates the leds
+        # menu and LEDS_CLASS is not in x86_64 defconfig (see the
+        # chain comment above); LEDS_KUNIT_TEST depends on
+        # KUNIT && LEDS_CLASS (drivers/leds/Kconfig:58-61).
+        scripts/config --file "$CONFIG" \
+            -e NEW_LEDS \
+            -e LEDS_CLASS \
+            -e KUNIT \
+            -e LEDS_KUNIT_TEST
+        ASSERT_SYMBOLS="CONFIG_NEW_LEDS CONFIG_LEDS_CLASS CONFIG_KUNIT CONFIG_LEDS_KUNIT_TEST"
         ;;
 esac
 

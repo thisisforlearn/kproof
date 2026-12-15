@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] leds: add KUnit test for getting a parentless LED
+
+Add a case to the existing led suite in drivers/leds/led-test.c
+covering led_get()/led_put() on a LED registered with a NULL
+parent device, the mode used by via-pmu-led, hp_accel and
+dell-wmi-led. The case registers such an LED, publishes it
+through led_add_lookup(), and looks it up by name as an
+orthogonal driver would.
+
+On unfixed code led_module_get() dereferences
+dev->parent->driver->owner with a NULL parent and the guest
+oopses mid-case. With the fix the get/release pair succeeds
+and returns the registered led_classdev.
+
+No new config symbol is needed: CONFIG_LEDS_KUNIT_TEST already
+builds drivers/leds/led-test.c.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/drivers/leds/led-test.c b/drivers/leds/led-test.c
+index ddf9aa9..5ea63f8 100644
+--- a/drivers/leds/led-test.c
++++ b/drivers/leds/led-test.c
+@@ -85,9 +85,41 @@ static void led_test_class_add_lookup_and_get(struct kunit *test)
+ 	led_remove_lookup(&lookup);
+ }
+ 
++static void led_test_class_null_parent_get(struct kunit *test)
++{
++	struct led_test_ddata *ddata = test->priv;
++	struct led_classdev *cdev = &ddata->cdev, *cdev_get;
++	struct device *dev = ddata->dev;
++	struct led_lookup_data lookup;
++	int ret;
++
++	/* Register a LED with no parent device, as some in-tree LEDs do */
++	cdev->name = "led-test-null-parent";
++	ret = led_classdev_register(NULL, cdev);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_EXPECT_TRUE(test, !cdev->dev->parent);
++
++	/* Make the LED available for lookup by name */
++	lookup.provider = cdev->name;
++	lookup.dev_id = dev_name(dev);
++	lookup.con_id = "led-test-null-1";
++	led_add_lookup(&lookup);
++
++	/* Look it up via the API, as an orthogonal driver would */
++	cdev_get = led_get(dev, "led-test-null-1");
++	KUNIT_ASSERT_FALSE(test, IS_ERR(cdev_get));
++	KUNIT_EXPECT_PTR_EQ(test, cdev_get, cdev);
++	KUNIT_EXPECT_STREQ(test, cdev_get->name, cdev->name);
++	led_put(cdev_get);
++
++	led_remove_lookup(&lookup);
++	led_classdev_unregister(cdev);
++}
++
+ static struct kunit_case led_test_cases[] = {
+ 	KUNIT_CASE(led_test_class_register),
+ 	KUNIT_CASE(led_test_class_add_lookup_and_get),
++	KUNIT_CASE(led_test_class_null_parent_get),
+ 	{ }
+ };
+ 

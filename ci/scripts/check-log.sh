@@ -18,6 +18,7 @@
 #   check-log.sh <serial.log> <expect-bitmap-pass|expect-bitmap-crash>
 #   check-log.sh <serial.log> <expect-rslib-pass|expect-rslib-hang>
 #   check-log.sh <serial.log> <expect-clk-pass|expect-clk-fail>
+#   check-log.sh <serial.log> <expect-led-pass|expect-led-crash>
 #   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
 #   <rip_regex> (BAR modes only) is a grep -E alternation of the
 #   expected faulting / probe-path symbol names for the matrix driver
@@ -260,13 +261,37 @@
 #       rollback case, zero clk-range-test `not ok` lines (suite
 #       or rollback case), KTAP header, done marker, no panic.
 #
+#   LED modes (no <rip_regex> needed; findings7/fix-led.md). Suite
+#   "led" (drivers/leds/led-test.c, built by
+#   CONFIG_LEDS_KUNIT_TEST=y): the new case
+#   led_test_class_null_parent_get runs last, after the two
+#   pre-existing cases, so on unfixed code the first two cases are
+#   `ok` and the third oopses in led_module_get() (NULL parent ->
+#   parent->driver deref) and panics the guest mid-KUnit (oops=panic
+#   on the QEMU cmdline) -- the bitmap crash construction, not the
+#   clk EXPECT-fail one. The patterns are deliberately narrow (the
+#   suite line, the pre-existing lookup case, and the new
+#   null-parent case only), mirroring the clk patterns, because
+#   the suite name "led" is a prefix of its own case names.
+#   expect-led-crash (baseline, test patch only): PASS requires
+#       the "# Subtest: led" header, an ok line for the
+#       pre-existing led_test_class_add_lookup_and_get case, a
+#       page-fault BUG with a co-located RIP naming
+#       led_module_get/led_get (30-line window, BAR construction)
+#       and a "Kernel panic" -- KTAP is incomplete and no
+#       done marker is required. A clean all-ok suite FAILS here.
+#   expect-led-pass (patched, fix + test): PASS requires the
+#       `ok ... led` suite line, an ok line for
+#       led_test_class_null_parent_get, zero led `not ok` lines,
+#       KTAP header, guest finisher done marker, no BUG/panic.
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -280,14 +305,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -405,6 +430,15 @@ CLK_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[
 CLK_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?clk-range-test[[:space:]]*$'
 CLK_ROLLBACK_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?clk_range_test_disjoint_rollback([[:space:]]|$|#)'
 CLK_ROLLBACK_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?clk_range_test_disjoint_rollback([[:space:]]|$|#)'
+# led suite: narrow patterns (suite line + the two lookup cases
+# only; see header -- the suite name "led" prefixes its case
+# names, so the suite line is anchored at end-of-line and the
+# cases are named in full).
+LED_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?(led|led_test_class_add_lookup_and_get|led_test_class_null_parent_get)([[:space:]]|$|#)'
+LED_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?(led|led_test_class_add_lookup_and_get|led_test_class_null_parent_get)([[:space:]]|$|#)'
+LED_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?led[[:space:]]*$'
+LED_NULLPARENT_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?led_test_class_null_parent_get([[:space:]]|$|#)'
+LED_CASE2_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?led_test_class_add_lookup_and_get([[:space:]]|$|#)'
 lib_ok_count=0
 lib_not_ok_count=0
 lib_common_checks() {
@@ -435,6 +469,30 @@ if [ "$MODE" = "expect-bitmap-crash" ] || [ "$MODE" = "expect-bitmap-pass" ]; th
         end=$((lineno + 30))
         if sed -n "${start},${end}p" "$LOG" | grep -qE "$BITMAP_RIP_RE"; then
             bitmap_crash_ok=true
+            break
+        fi
+    done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
+fi
+
+# LED baseline signature: page-fault BUG header with a co-located
+# RIP naming the NULL-parent deref site (30-line BAR window, same
+# construction as bitmap). led_module_get is static and may inline
+# into led_get (led_put named for symmetry). Computed for both led
+# modes (the pass mode vetoes on it).
+LED_RIP_RE='RIP: 0010:(led_module_get|led_get|led_put)(\+0x[0-9a-f]+)?'
+led_bug_seen=false
+led_crash_ok=false
+if [ "$MODE" = "expect-led-crash" ] || [ "$MODE" = "expect-led-pass" ]; then
+    while IFS= read -r bugline; do
+        led_bug_seen=true
+        lineno=${bugline%%:*}
+        case "$lineno" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        start=$((lineno + 1))
+        end=$((lineno + 30))
+        if sed -n "${start},${end}p" "$LOG" | grep -qE "$LED_RIP_RE"; then
+            led_crash_ok=true
             break
         fi
     done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
@@ -867,6 +925,58 @@ expect-clk-pass)
         fail "patched kernel: no 'ok ... clk_range_test_disjoint_rollback' line in $LOG (rollback case missing -- test patch not applied, or suite truncated)"
     echo "PASS: clk-range-test suite passed (suite ok line + clk_range_test_disjoint_rollback ok, 0 not-ok, KTAP header present, guest finisher completed, no panic)"
     ;;
+expect-led-crash)
+    # Baseline signature (test patch only): the null-parent case
+    # (third, after the two pre-existing cases) dereferences
+    # dev->parent->driver in led_module_get() and panics mid-KUnit
+    # (oops=panic). PASS requires the suite header, the second
+    # pre-existing case ok (proving the crash is in our case, not
+    # an earlier one), the co-located BUG/RIP pair, and Kernel
+    # panic. Done marker not required (panic pre-/init). A clean
+    # all-ok suite FAILS here (fix leaked in / wrong kernel).
+    grep -qE '# Subtest: led([[:space:]]|$)' "$LOG" || \
+        fail "baseline: no '# Subtest: led' header in $LOG (led KUnit suite never started)"
+    # Suite-ok check with not-ok lines filtered out: a
+    # "not ok <n> - led" suite line also matches LED_SUITE_OK_RE
+    # (the "ok" inside "not ok") and must not count as clean --
+    # same guard as the clk-fail all-ok check.
+    if { grep -E "$LED_SUITE_OK_RE" "$LOG" || true; } | grep -qvE "$LED_NOT_OK_RE"; then
+        fail "baseline: led suite completed ok (clean run; the NULL-parent deref did not fire -- wrong kernel, or the fix leaked in)"
+    fi
+    led_case2_ok=$( { grep -E "$LED_CASE2_OK_RE" "$LOG" || true; } | grep -vE "$LED_NOT_OK_RE" | grep -c . || true )
+    [ "$led_case2_ok" -ge 1 ] || \
+        fail "baseline: no 'ok ... led_test_class_add_lookup_and_get' line in $LOG (the pre-existing cases did not pass before the crash -- crash may be in an earlier case, or the suite never ran)"
+    if [ "$led_crash_ok" != true ]; then
+        if [ "$led_bug_seen" = true ]; then
+            fail "baseline: page-fault BUG present but no co-located RIP matching led_module_get/led_get/led_put within the following 30 lines"
+        fi
+        fail "baseline: no 'BUG: unable to handle page fault for address:' header with co-located RIP matching led_module_get/led_get within 30 lines (bug did not fire, or a setup failure kept the case from running -- see log tail above)"
+    fi
+    grep -qE 'Kernel panic' "$LOG" || \
+        fail "baseline: BUG/RIP signature present but no 'Kernel panic' in $LOG (expected oops=panic termination mid-KUnit)"
+    echo "PASS: led NULL-parent deref reproduced on baseline ('# Subtest: led' + pre-existing cases ok + BUG header + co-located RIP matching led_module_get/led_get + Kernel panic; KTAP incomplete, no suite-ok line)"
+    ;;
+expect-led-pass)
+    # Patched kernel: every led case ok (suite line aggregates
+    # them), the null-parent case specifically ok, zero led
+    # not-ok lines, no BUG/panic, guest finisher completed.
+    lib_common_checks led "$LED_OK_RE" "$LED_NOT_OK_RE"
+    [ "$led_bug_seen" = false ] || fail "patched kernel still page-faults (BUG header present; see log tail above)"
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    if [ "$lib_not_ok_count" -gt 0 ]; then
+        echo "led not-ok lines in $LOG:" >&2
+        grep -E "$LED_NOT_OK_RE" "$LOG" >&2 || true
+        fail "patched kernel: $lib_not_ok_count led 'not ok' line(s) present (see above); expected all led cases ok"
+    fi
+    grep -qE "$LED_SUITE_OK_RE" "$LOG" || \
+        fail "patched kernel: no 'ok ... - led' suite line in $LOG (led suite did not complete ok)"
+    led_nullparent_ok=$( { grep -E "$LED_NULLPARENT_OK_RE" "$LOG" || true; } | grep -vE "$LED_NOT_OK_RE" | grep -c . || true )
+    [ "$led_nullparent_ok" -ge 1 ] || \
+        fail "patched kernel: no 'ok ... led_test_class_null_parent_get' line in $LOG (null-parent case missing -- test patch not applied, or suite truncated)"
+    echo "PASS: led suite passed (suite ok line + led_test_class_null_parent_get ok, 0 not-ok, KTAP header present, guest finisher completed, no BUG/panic)"
+    ;;
 expect-ehci-crash)
     ehci_common_checks
     # Baseline signature (either oracle): a UBSAN negation report
@@ -898,6 +1008,6 @@ expect-ehci-clean)
     echo "PASS: EHCI companion_store rejects INT_MIN on patched kernel (attr found, write rc=$ehci_write_rc nonzero, guest done, no ehci-sysfs UBSAN report)"
     ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-crash or expect-clean)"
     ;;
 esac

@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: leds: fix NULL deref in led_classdev_get for parentless LEDs
+
+led_module_get() and led_put() dereference
+led_cdev->dev->parent->driver->owner unconditionally to pin and
+release the provider module. A LED class device has no parent
+when it was registered with a NULL parent device, which is a
+supported mode used in-tree by via-pmu-led, hp_accel and
+dell-wmi-led; the same deref also faults if the parent's driver
+has been detached. Any led_get() lookup of such an LED (and the
+devm_of_led_get() paths that funnel through it) therefore oopses
+with a NULL deref instead of working.
+
+Derive the owner module safely in a new led_cdev_owner() helper
+and pass it to try_module_get()/module_put(). A NULL owner is
+safe to pass to both: try_module_get(NULL) returns true and
+module_put(NULL) is a no-op (kernel/module/main.c), exactly as
+for built-in providers whose driver->owner is THIS_MODULE
+(NULL), so parentless LEDs can now be obtained and released.
+A provider whose owner module is actually dying still fails
+try_module_get() and led_get() still returns -ENODEV.
+
+Caller audit: led_module_get() is reached from led_get() (by
+provider name, via led_add_lookup()) and from fwnode_led_get(),
+hence also from devm_led_get(), devm_of_led_get() and
+devm_of_led_get_optional(); led_put() pairs every successful
+get and is also called from the devm release and allocation
+error paths. These were the only two dev->parent dereferences
+in led-class.c.
+
+No Fixes: tag: this tree is shallow, so the introducing commit
+is not identifiable locally.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+
+diff --git a/drivers/leds/led-class.c b/drivers/leds/led-class.c
+index 00be3cb..e3358df 100644
+--- a/drivers/leds/led-class.c
++++ b/drivers/leds/led-class.c
+@@ -220,6 +220,23 @@ static int led_resume(struct device *dev)
+ 
+ static SIMPLE_DEV_PM_OPS(leds_class_dev_pm_ops, led_suspend, led_resume);
+ 
++/*
++ * Return the module that owns @led_cdev, or NULL if there is none to
++ * pin: the LED may have been registered without a parent device (or
++ * its parent's driver may already be gone), and built-in providers
++ * have no owner module either. try_module_get(NULL) succeeds and
++ * module_put(NULL) is a no-op, so callers can use the result directly.
++ */
++static struct module *led_cdev_owner(struct led_classdev *led_cdev)
++{
++	struct device *parent = led_cdev->dev->parent;
++
++	if (parent && parent->driver)
++		return parent->driver->owner;
++
++	return NULL;
++}
++
+ static struct led_classdev *led_module_get(struct device *led_dev)
+ {
+ 	struct led_classdev *led_cdev;
+@@ -229,7 +246,7 @@ static struct led_classdev *led_module_get(struct device *led_dev)
+ 
+ 	led_cdev = dev_get_drvdata(led_dev);
+ 
+-	if (!try_module_get(led_cdev->dev->parent->driver->owner)) {
++	if (!try_module_get(led_cdev_owner(led_cdev))) {
+ 		put_device(led_cdev->dev);
+ 		return ERR_PTR(-ENODEV);
+ 	}
+@@ -282,7 +299,7 @@ static struct led_classdev *fwnode_led_get(struct fwnode_handle *fwnode,
+  */
+ void led_put(struct led_classdev *led_cdev)
+ {
+-	module_put(led_cdev->dev->parent->driver->owner);
++	module_put(led_cdev_owner(led_cdev));
+ 	put_device(led_cdev->dev);
+ }
+ EXPORT_SYMBOL_GPL(led_put);
