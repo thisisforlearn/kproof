@@ -10,7 +10,8 @@ the port to the EHCI controller.
 
 Writing -2147483648 makes portnum == INT_MIN, and negating
 it is signed integer overflow. That is undefined behaviour
-and is caught by CONFIG_UBSAN_SIGNED_OVERFLOW. In a
+and is caught by the signed-integer-overflow sanitizer
+(CONFIG_UBSAN_INTEGER_WRAP) where enabled. In a
 non-UBSAN build it wraps back to INT_MIN and is then
 rejected by the range check, so this is UB rather than an
 out-of-bounds access.
