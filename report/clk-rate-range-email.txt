@@ -1,0 +1,81 @@
+To: Stephen Boyd <sboyd@kernel.org>
+Cc: Brian Masney <bmasney+clk@redhat.com>,
+    Jerome Brunet <jbrunet+clk@baylibre.com>,
+    linux-clk@vger.kernel.org,
+    linux-kernel@vger.kernel.org
+Subject: [PATCH] clk: roll back min/max_rate on failed clk_set_rate_range_nolock()
+
+clk_set_rate_range_nolock() saves the old min/max, stores the new
+range in struct clk, and only then calls
+clk_core_check_boundaries(). If that check fails, it returns
+-EINVAL via goto out without restoring the saved values -- despite
+the "Save the current values in case we need to rollback the
+change" comment, and unlike the clk_core_set_rate_nolock() failure
+path below it, which does restore old_min/old_max.
+
+The rejected range stays linked in core->clks. When it is disjoint
+from another consumer, clk_core_get_boundaries() aggregates it
+into an inverted window (e.g. a valid [1000, 2000] user plus a
+rejected [3000, 4000] user gives [3000, 2000]): clk_set_rate() then
+always fails (no rate satisfies the clk_calc_new_rates() range
+check) and clk_round_rate() can return a rate outside the valid
+user's own maximum. Every consumer of the core is wedged until
+the rejected consumer calls clk_put(), which unlinks it before
+resetting its range and so masks the bug.
+
+Restore old_min/old_max on the boundary-check failure, mirroring
+the existing set_rate rollback. The old values are exactly what
+must be restored: 0/ULONG_MAX for a fresh consumer (see
+clk_alloc()), or the previously set valid range for a consumer
+changing its range. The exclusive rate protect/unprotect around
+the change is already balanced via the out: label, and no other
+state is touched before the check.
+
+Caller audit: the only callers of clk_set_rate_range_nolock()
+are clk_set_rate_range() -- and, through it, clk_set_min_rate(),
+clk_set_max_rate() and clk_drop_range() -- plus __clk_put(), which
+resets an already-unlinked consumer to (0, ULONG_MAX) and is
+unaffected. Fixing the nolock helper fixes every path.
+
+No Fixes: tag: this tree is shallow, so the introducing commit
+is not identifiable locally.
+
+Testing: KUnit repro in QEMU (GitHub Actions run
+https://github.com/thisisforlearn/kproof/actions/runs/49491561162;
+harness-side clk_range_test_disjoint_rollback case lives in
+the kproof repo, not in this patch): baseline (test-only)
+fails in "# Subtest: clk-range-test" with
+"# clk_range_test_disjoint_rollback: EXPECTATION FAILED at
+drivers/clk/clk_test.c:1546", "Expected
+clk_set_rate(user1, 1500) == 0, but
+clk_set_rate(user1, 1500) == -22 (0xffffffffffffffea)" and
+"# clk_range_test_disjoint_rollback: EXPECTATION FAILED at
+drivers/clk/clk_test.c:1551", "Expected rounded <= 2000,
+but rounded == 3000 (0xbb8)", then
+"not ok 4 clk_range_test_disjoint_rollback" and
+"# clk-range-test: pass:11 fail:1 skip:0 total:12";
+with this patch: "ok 4 clk_range_test_disjoint_rollback",
+"# clk-range-test: pass:12 fail:0 skip:0 total:12" and
+"ok 13 clk-range-test". checkpatch --strict: 0 errors;
+git apply --check clean.
+Harness: https://github.com/thisisforlearn/kproof
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/clk/clk.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 8103450..0000000 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -2745,7 +2745,9 @@ static int clk_set_rate_range_nolock(struct clk *clk,
+ 	clk->min_rate = min;
+ 	clk->max_rate = max;
+ 
+ 	if (!clk_core_check_boundaries(clk->core, min, max)) {
++		clk->min_rate = old_min;
++		clk->max_rate = old_max;
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
