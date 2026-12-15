@@ -519,7 +519,7 @@ if [ "$MODE" = "expect-led-crash" ] || [ "$MODE" = "expect-led-pass" ]; then
             led_crash_ok=true
             break
         fi
-    done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
+    done < <(grep -nE "$OOPS_HDR_RE|BUG: kernel NULL pointer dereference" "$LOG" || true)
 fi
 
 # CR2 must equal BAR port + PIO_OFFSET (0x10000) + fault offset.

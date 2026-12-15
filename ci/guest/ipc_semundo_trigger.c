@@ -258,8 +258,8 @@ static void actor_main(struct phase_pipes *pp, const struct phase_cfg *cfg)
 {
 	int keep[] = {
 		pp->map_ready[1], pp->map_go[0],
-		pp->a_to_holder[1], pp->a_to_main[1],
-		pp->b_to_obsv[1], pp->b_to_main[1], pp->bsemop[1],
+		pp->a_to_holder[0], pp->a_to_holder[1], pp->a_to_main[1],
+		pp->b_to_obsv[0], pp->b_to_obsv[1], pp->b_to_main[1], pp->bsemop[1],
 	};
 	struct sembuf sop;
 	pid_t pid;
