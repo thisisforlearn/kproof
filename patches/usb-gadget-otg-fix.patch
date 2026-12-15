@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] usb: gadget: make OTG descriptor per-gadget instead of file-global
+
+configfs gadgets share a single file-global otg_desc array.
+configfs_composite_bind() allocates it for the first OTG gadget
+that binds and points every OTG gadget's usb_configuration at
+that array, so all bound configfs gadgets alias one OTG
+descriptor, initialised from the first gadget's otg_caps.
+
+configfs_composite_unbind() unconditionally frees the global
+descriptor. Unbinding one gadget therefore leaves any other
+bound gadget with descriptors[0] == NULL: its config blob
+silently loses the OTG descriptor (usb_descriptor_fillbuf()
+stops at the NULL entry), and a host GET_DESCRIPTOR(OTG)
+request reaches memcpy(req->buf, config->descriptors[0], ...)
+in composite_setup() with a NULL source. A bind failure after
+the allocation also leaked it, because gadget_bind_driver()
+does not call unbind() on the err_bind path, so a later gadget
+could inherit a descriptor built from another gadget's caps.
+
+Move the descriptor array into struct gadget_info so each
+configfs gadget allocates, owns and frees its own OTG
+descriptor, initialised from its own gadget. Clear each
+config's ->descriptors and free the descriptor on both unbind
+and bind failure. Legacy gadget drivers keep their per-module
+statics; each is a singleton driver, so they cannot alias
+across gadgets this way.
+
+Also bail out of the USB_DT_OTG case in composite_setup() when
+the selected config has no descriptor array or its first entry
+is NULL, instead of dereferencing it in memcpy(). This covers
+drivers whose configs carry no OTG descriptor.
+
+No Fixes tag is included: the introducing commit is not
+identifiable from the available (shallow) history.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/usb/gadget/composite.c |  3 ++-
+ drivers/usb/gadget/configfs.c  | 25 +++++++++++++++++--------
+ 2 files changed, 19 insertions(+), 9 deletions(-)
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index de67768..797c011 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -1867,7 +1867,8 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 							&cdev->configs,
+ 							struct usb_configuration,
+ 							list);
+-				if (!config)
++				if (!config || !config->descriptors ||
++				    !config->descriptors[0])
+ 					goto done;
+ 
+ 				if (gadget->otg_caps &&
+diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
+index 568b2a0..010ec06 100644
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -32,8 +32,6 @@ static int check_user_usb_string(const char *name,
+ #define MAX_NAME_LEN	40
+ #define MAX_USB_STRING_LANGS 2
+ 
+-static const struct usb_descriptor_header *otg_desc[2];
+-
+ struct gadget_info {
+ 	struct config_group group;
+ 	struct config_group functions_group;
+@@ -56,6 +54,7 @@ struct gadget_info {
+ 	u16 bcd_webusb_version;
+ 	u8 b_webusb_vendor_code;
+ 	char landing_page[WEBUSB_URL_RAW_MAX_LENGTH];
++	const struct usb_descriptor_header *otg_desc[2];
+ 
+ 	spinlock_t spinlock;
+ 	bool unbind;
+@@ -1683,6 +1682,16 @@ cleanup:
+ 	return us;
+ }
+ 
++static void configfs_free_otg_desc(struct gadget_info *gi)
++{
++	struct usb_configuration *c;
++
++	list_for_each_entry(c, &gi->cdev.configs, list)
++		c->descriptors = NULL;
++	kfree(gi->otg_desc[0]);
++	gi->otg_desc[0] = NULL;
++}
++
+ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 		struct usb_gadget_driver *gdriver)
+ {
+@@ -1754,7 +1763,7 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 		cdev->use_os_string = false;
+ 	}
+ 
+-	if (gadget_is_otg(gadget) && !otg_desc[0]) {
++	if (gadget_is_otg(gadget) && !gi->otg_desc[0]) {
+ 		struct usb_descriptor_header *usb_desc;
+ 
+ 		usb_desc = usb_otg_descriptor_alloc(gadget);
+@@ -1763,8 +1772,8 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 			goto err_comp_cleanup;
+ 		}
+ 		usb_otg_descriptor_init(gadget, usb_desc);
+-		otg_desc[0] = usb_desc;
+-		otg_desc[1] = NULL;
++		gi->otg_desc[0] = usb_desc;
++		gi->otg_desc[1] = NULL;
+ 	}
+ 
+ 	/* Go through all configs, attach all functions */
+@@ -1775,7 +1784,7 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 		struct gadget_config_name *cn;
+ 
+ 		if (gadget_is_otg(gadget))
+-			c->descriptors = otg_desc;
++			c->descriptors = gi->otg_desc;
+ 
+ 		/* Properly configure the bmAttributes wakeup bit */
+ 		check_remote_wakeup_config(gadget, c);
+@@ -1824,6 +1833,7 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ err_purge_funcs:
+ 	purge_configs_funcs(gi);
+ err_comp_cleanup:
++	configfs_free_otg_desc(gi);
+ 	composite_dev_cleanup(cdev);
+ 	return ret;
+ }
+@@ -1842,8 +1852,7 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
+ 	gi->unbind = 1;
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ 
+-	kfree(otg_desc[0]);
+-	otg_desc[0] = NULL;
++	configfs_free_otg_desc(gi);
+ 	purge_configs_funcs(gi);
+ 	composite_dev_cleanup(cdev);
+ 	usb_ep_autoconfig_reset(cdev->gadget);
