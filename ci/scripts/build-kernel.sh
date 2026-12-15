@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Vaibhav (kproof)
 # Build an x86_64 kernel for the kproof QEMU harnesses (matrix drivers:
 # m_can_pci, sbitmap, dw_mmc_pci, selinux, gfs2, jffs2, plx_dma,
-# gpio-merrifield, bitmap, rslib, ehci, clk, led, ipc; see
+# gpio-merrifield, bitmap, rslib, ehci, clk, led, ipc, acpi; see
 # ci/README.md). The
 # current workflow matrix is sbitmap (KUnit, two-leg), selinux (kmemleak/
 # slabinfo, two-leg), gfs2 (UBSAN lf_depth, two-leg), jffs2
@@ -20,7 +20,7 @@
 # Required environment:
 #   LINUX_DIR       - Linux source tree (already cloned at the ref under test)
 #   BUILD_DIR       - out-of-tree build directory (passed as O=)
-#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk | led | ipc
+#   KPROOF_DRIVER   - m_can_pci | sbitmap | dw_mmc_pci | selinux | gfs2 | jffs2 | plx_dma | gpio-merrifield | bitmap | rslib | ehci | clk | led | ipc | acpi
 #                     (selects the config symbols forced =y below;
 #                     fail-loud otherwise)
 #
@@ -62,12 +62,12 @@ set -euo pipefail
 
 : "${LINUX_DIR:?LINUX_DIR must point at the Linux source tree}"
 : "${BUILD_DIR:?BUILD_DIR must be set}"
-: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc)}"
+: "${KPROOF_DRIVER:?KPROOF_DRIVER must be set (m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc|acpi)}"
 
 case "$KPROOF_DRIVER" in
-    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc) ;;
+    m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc|acpi) ;;
     *)
-        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc)" >&2
+        echo "::error::unknown KPROOF_DRIVER='$KPROOF_DRIVER' (expected m_can_pci|sbitmap|dw_mmc_pci|selinux|gfs2|jffs2|plx_dma|gpio-merrifield|bitmap|rslib|ehci|clk|led|ipc|acpi)" >&2
         exit 1
         ;;
 esac
@@ -317,6 +317,15 @@ CONFIG="$BUILD_DIR/.config"
 #     HAVE_ARCH_KASAN -- arch/x86/Kconfig:197 selects it on X86_64 --
 #     && SYSFS && !SLUB_TINY, so SYSFS is forced and SLUB_TINY
 #     disabled; KASAN_GENERIC selects SLUB_DEBUG). All asserted =y.
+#   acpi: ACPI (menuconfig bool, drivers/acpi/Kconfig:9-17; depends on
+#     ARCH_SUPPORTS_ACPI, default y if X86) forced =y. x86_64 defconfig
+#     already ships it =y, forced anyway so a defconfig drift fails
+#     loud here. scan.o (acpi_bus_get_ejd, the _EJD evaluation site)
+#     is unconditional inside the ACPI core (drivers/acpi/Makefile:43,
+#     acpi-y), so no sub-option is needed: the crafted SSDT attached
+#     by QEMU (-acpitable, run-qemu.sh) is enough -- _EJD is evaluated
+#     for every device by acpi_bus_attach() during boot scan, with no
+#     guest trigger. Asserted exact =y below.
 # CONFIG_PCI is asserted =y too (it is =y in x86_64 defconfig; the assert
 # makes a defconfig change that dropped it fail loudly here instead of
 # silently in the guest). Boot-path configs (BLK_DEV_INITRD/RD_GZIP for
@@ -602,6 +611,19 @@ case "$KPROOF_DRIVER" in
             -e KASAN_GENERIC \
             -d SLUB_TINY
         ASSERT_SYMBOLS="CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_USER_NS CONFIG_KASAN CONFIG_KASAN_GENERIC"
+        ;;
+    acpi)
+        # Built-in only (=y; ACPI is a bool menuconfig, never =m):
+        # the guest loads no modules and needs the ACPI core (scan.o
+        # included) registered at boot so the crafted SSDT's _EJD is
+        # evaluated during acpi_bus_scan. Already =y in x86_64
+        # defconfig; forced anyway so a defconfig drift (or ACPI=n by
+        # a future default change) fails loud here instead of
+        # silently booting a kernel that never scans the device.
+        # See the chain comment above.
+        scripts/config --file "$CONFIG" \
+            -e ACPI
+        ASSERT_SYMBOLS="CONFIG_ACPI"
         ;;
 esac
 

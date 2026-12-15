@@ -48,6 +48,8 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `led patched` | `true` | `led-null-parent-fix.patch led-null-parent-test.patch` (fix **then** tests) | `expect-led-pass` | Every `led` case `ok`, including `led_test_class_null_parent_get`; guest reaches `/init` and finishes |
 | `ipc baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-ipc-crash` | Static trigger's variant A leaves A sem0=1, B sem0=4 (A's `adj[0]=-1` applied in B, A never undone), and/or variant B hits a KASAN `slab-out-of-bounds` in `perform_atomic_semop`/`exit_sem`; guest may still finish (done not required) |
 | `ipc patched` | `true` | `ipc-sem-undo-ns-fix.patch` (fix alone) | `expect-ipc-clean` | Variant A correct `{A=0, B=5}`, variant B clean `{A=0, B249=1, rc=0}`, guest done, no KASAN report |
+| `acpi baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-acpi-crash` | Crafted SSDT attached (`-acpitable`): its `\_SB.DEV0` `_EJD` returns Integer `0x4141414141414141`; baseline `acpi_bus_get_ejd()` uses it as a pathname string and faults during boot-time ACPI scan — page-fault BUG + co-located RIP `acpi_get_handle`/`acpi_bus_attach`/… + `Kernel panic`, pre-`/init` (no done marker) |
+| `acpi patched` | `true` | `acpi-ejd-typecheck-fix.patch` (fix alone) | `expect-acpi-clean` | Same SSDT: `_EJD` type check returns `AE_TYPE`, the bogus value is ignored, `INT0001` device present in sysfs, guest done, no BUG/oops/panic |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -118,8 +120,8 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk,led,ipc} × {baseline, patched}` = 24 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → compile IPC sem_undo trigger (ipc legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, ehci legs pack `repro-ehci.sh`, ipc legs pack `repro-ipc.sh` + `/ipc_semundo_trigger` via `REPRO_BINARY`) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs, `-device usb-ehci` on ehci legs only via `run-qemu.sh`) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`; ehci legs use `expect-ehci-crash`/`expect-ehci-clean`; clk legs use `expect-clk-fail`/`expect-clk-pass`; led legs use `expect-led-crash`/`expect-led-pass`; ipc legs use `expect-ipc-crash`/`expect-ipc-clean`) → upload logs |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); for `ehci`, `USB` + `USB_PCI` + `USB_EHCI_HCD` + `USB_EHCI_PCI` asserted `=y` (`USB_EHCI_ROOT_HUB_TT` **disabled**, so `ehci_is_TDI` is the constant 0 and the companion attr is always created) plus `UBSAN` + `UBSAN_SHIFT` with `UBSAN_TRAP` disabled (mirroring gfs2) **and** `UBSAN_INTEGER_WRAP` (+ its `BROKEN` gate, asserted) — the only `-fsanitize=signed-integer-overflow` source in this tree; `UBSAN_SHIFT` alone cannot instrument the negation (see **EHCI companion harness** below); for `clk`, `COMMON_CLK` + `KUNIT` + `CLK_KUNIT_TEST` asserted `=y` (see **clk rate-range rollback harness** below); for `led`, `NEW_LEDS` + `LEDS_CLASS` + `KUNIT` + `LEDS_KUNIT_TEST` asserted `=y` (see **LED NULL-parent harness** below); for `ipc`, `SYSVIPC` + `IPC_NS` + `USER_NS` + `SYSFS` + `KASAN` + `KASAN_GENERIC` forced with `SLUB_TINY` disabled, all asserted `=y` (see **IPC sem_undo namespace harness** below); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk,led,ipc,acpi} × {baseline, patched}` = 26 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → compile IPC sem_undo trigger (ipc legs, `gcc -static`) → generate crafted ACPI SSDT (`python3 ci/guest/make_acpi_ssdt.py`, acpi legs only) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, ehci legs pack `repro-ehci.sh`, ipc legs pack `repro-ipc.sh` + `/ipc_semundo_trigger` via `REPRO_BINARY`, acpi legs pack `repro-acpi.sh`) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs, `-device usb-ehci` on ehci legs only and `-acpitable file=$ACPI_SSDT` on acpi legs only via `run-qemu.sh`) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`; ehci legs use `expect-ehci-crash`/`expect-ehci-clean`; clk legs use `expect-clk-fail`/`expect-clk-pass`; led legs use `expect-led-crash`/`expect-led-pass`; ipc legs use `expect-ipc-crash`/`expect-ipc-clean`; acpi legs use `expect-acpi-crash`/`expect-acpi-clean`) → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); for `ehci`, `USB` + `USB_PCI` + `USB_EHCI_HCD` + `USB_EHCI_PCI` asserted `=y` (`USB_EHCI_ROOT_HUB_TT` **disabled**, so `ehci_is_TDI` is the constant 0 and the companion attr is always created) plus `UBSAN` + `UBSAN_SHIFT` with `UBSAN_TRAP` disabled (mirroring gfs2) **and** `UBSAN_INTEGER_WRAP` (+ its `BROKEN` gate, asserted) — the only `-fsanitize=signed-integer-overflow` source in this tree; `UBSAN_SHIFT` alone cannot instrument the negation (see **EHCI companion harness** below); for `clk`, `COMMON_CLK` + `KUNIT` + `CLK_KUNIT_TEST` asserted `=y` (see **clk rate-range rollback harness** below); for `led`, `NEW_LEDS` + `LEDS_CLASS` + `KUNIT` + `LEDS_KUNIT_TEST` asserted `=y` (see **LED NULL-parent harness** below); for `ipc`, `SYSVIPC` + `IPC_NS` + `USER_NS` + `SYSFS` + `KASAN` + `KASAN_GENERIC` forced with `SLUB_TINY` disabled, all asserted `=y` (see **IPC sem_undo namespace harness** below); for `acpi`, `ACPI` asserted `=y` (already in x86_64 defconfig; `scan.o` is unconditional in the ACPI core — see **ACPI _EJD type confusion harness** below); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
@@ -132,8 +134,10 @@ hang, test not built-in), not that the tests failed.
 | `ci/scripts/repro-ehci.sh` | EHCI guest driver `/init` runs on ehci legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `ehci-pci` driver + `setsid`, locates the `companion` attribute (primary: `/sys/bus/pci/devices/<bdf>/companion`; absent → `companion-attr-absent` marker, **no done**, poweroff — a harness NO-GO both checker modes fail on), logs `companion-attr-found path=…` + the current value, writes `-2147483648` from a `setsid` child, logs `companion write attempt returned rc=…`, re-reads the attr, prints done (see **EHCI companion INT_MIN harness** below) |
 | `ci/scripts/repro-ipc.sh` | IPC sem_undo guest driver `/init` runs on ipc legs: 180 s watchdog, mounts proc/sysfs/devtmpfs, `panic_on_oops=1`, preflights `/ipc_semundo_trigger` + `setsid`, runs the helper under `setsid` (its `IPC-VARIANT-A/B` lines go straight to the serial console), logs `TRIGGER_RC=`, prints done only on helper rc 0 (see **IPC sem_undo namespace harness** below) |
 | `ci/guest/ipc_semundo_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/ipc_semundo_trigger` via `REPRO_BINARY`): variant A semantic sequence (250/250 namespaces, `{A=0,B=5}` correct vs `{A=1,B=4}` baseline) then variant B KASAN sequence (1/250 namespaces, `semadj[249]` op) as a second independent actor phase; actor does `unshare(CLONE_NEWUSER)` + parent-written maps, holder/observer report `GETVAL` after the actor is reaped; semid mismatch prints the INCONCLUSIVE marker and exits 2 |
-| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=` (plus `-device usb-ehci` **only** when `KPROOF_DRIVER=ehci`, appended after the shared argv so other legs are unchanged), `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang\|expect-ehci-crash\|expect-ehci-clean\|expect-clk-pass\|expect-clk-fail\|expect-led-pass\|expect-led-crash>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below), the EHCI `expect-ehci-crash`/`expect-ehci-clean` gates (see **EHCI companion INT_MIN harness** below), the clk `expect-clk-fail`/`expect-clk-pass` gates (see **clk rate-range rollback harness** below), and the led `expect-led-crash`/`expect-led-pass` gates (see **LED NULL-parent harness** below), and the ipc `expect-ipc-crash`/`expect-ipc-clean` gates (see **IPC sem_undo namespace harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
+| `ci/scripts/repro-acpi.sh` | ACPI guest finisher `/init` runs on acpi legs: 180 s watchdog, mounts proc/sys/devtmpfs, scans `/sys/bus/acpi/devices/*/hid` for `INT0001`, logs `acpi-device-present path=… hid=INT0001` + `done` only when found (absent → `acpi-device-absent` marker, **no done** — both checker modes fail on it; see **ACPI _EJD type confusion harness** below) |
+| `ci/guest/make_acpi_ssdt.py` | crafted-SSDT generator (host, acpi legs; `python3`, stdlib only): hand-encodes the complete 81-byte SSDT (rev 2, fixed OEM ids, valid checksum, generator self-checks header length/checksum + all three AML PkgLengths) whose `\_SB.DEV0` `_EJD` returns Integer `0x4141414141414141`; attached by QEMU `-acpitable file=…` via `ACPI_SSDT` |
+| `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=` (plus `-device usb-ehci` **only** when `KPROOF_DRIVER=ehci`, and `-acpitable file=$ACPI_SSDT` **only** when `KPROOF_DRIVER=acpi` — `ACPI_SSDT` required/existence-checked on those legs, ignored otherwise — both appended after the shared argv so other legs are unchanged), `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang\|expect-ehci-crash\|expect-ehci-clean\|expect-clk-pass\|expect-clk-fail\|expect-led-pass\|expect-led-crash>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below), the EHCI `expect-ehci-crash`/`expect-ehci-clean` gates (see **EHCI companion INT_MIN harness** below), the clk `expect-clk-fail`/`expect-clk-pass` gates (see **clk rate-range rollback harness** below), and the led `expect-led-crash`/`expect-led-pass` gates (see **LED NULL-parent harness** below), and the ipc `expect-ipc-crash`/`expect-ipc-clean` gates (see **IPC sem_undo namespace harness** below), and the acpi `expect-acpi-crash`/`expect-acpi-clean` gates (see **ACPI _EJD type confusion harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -1223,6 +1227,108 @@ Generic KASAN poisons past the `kvzalloc_flex` requested size, so
 `semadj[249]` on the size-1 undo reports even with slab-bucket
 rounding. (4) The helper's value markers precede any variant B
 fallout on the serial console (pipe-synchronised, flushed).
+
+## ACPI _EJD type confusion harness
+
+Proof for `patches/acpi-ejd-typecheck-fix.patch` (check
+`obj->type == ACPI_TYPE_STRING` on the `_EJD` result in
+`acpi_bus_get_ejd()` before passing `obj->string.pointer` to
+`acpi_get_handle()`, `drivers/acpi/scan.c:986`; record in
+`findings8/fix-acpi.md`, hunt `findings8/acpi-hunt.md` §1).
+`acpi_evaluate_object()` is untyped and in `union acpi_object`
+`string.pointer` aliases `integer.value`, so an `_EJD` returning
+an Integer turned the integer value itself into a pathname
+pointer, dereferenced at `pathname[0]` in `acpi_get_handle()`
+(`drivers/acpi/acpica/nsxfname.c:77`) during boot-time scan —
+`acpi_bus_attach()` (`scan.c:2421`) evaluates `_EJD` for **every**
+device, before the readiness gate, so no guest action is needed
+and the crash is pre-`/init`.
+
+**Trigger (host, acpi legs only):** `ci/guest/make_acpi_ssdt.py`
+hand-encodes the exact hunt-recipe SSDT (no iasl needed): a
+complete 81-byte SSDT (36-byte header, revision 2, fixed OEM
+ids `KPROOF`/`EJDSSDT`, valid byte-9 checksum, fully
+deterministic) carrying `Scope (\_SB) { Device (DEV0) { Name
+(_HID, "INT0001") Method (_EJD, 0) { Return
+(0x4141414141414141) } } }`. The generator self-checks the header
+Length/checksum and decodes all three AML PkgLengths (Scope/
+Device/Method) against the constructed boundaries. No `_STA` is
+emitted: a missing `_STA` defaults to
+present|enabled|UI|functioning (`acpi_bus_get_status_handle()`,
+`drivers/acpi/bus.c:86-89`), and `_EJD` is evaluated before that
+gate anyway. `run-qemu.sh` attaches it as `-acpitable
+file=$ACPI_SSDT` only when `KPROOF_DRIVER=acpi` (required +
+existence-checked there; ignored on all other legs).
+
+**Guest protocol (`ci/scripts/repro-acpi.sh`, watchdog 180 s,
+markers `KPROOF-REPRO:`; identical on both legs):** mount
+proc/sysfs/devtmpfs, scan `/sys/bus/acpi/devices/*/hid` for
+`INT0001`, log `acpi-device-present path=… hid=INT0001` and
+`done` only when found; absent → `acpi-device-absent` marker, no
+`done` (a harness setup failure both modes reject). On the
+baseline kernel this script never runs — the panic is during
+boot scan, before `/init`.
+
+**Checker rules (`check-log.sh`):**
+
+- **`expect-acpi-crash` (baseline) PASS:** a `BUG: unable to
+  handle page fault for address:` header with a co-located
+  (30-line window, BAR construction) `RIP:
+  0010:acpi_get_handle|acpi_ns_get_node|acpi_bus_get_ejd|
+  acpi_bus_attach|acpi_bus_scan|acpi_walk_namespace` line **and**
+  a `Kernel panic`. CR2 arithmetic is deliberately not used: the
+  fault is pre-`/init` (no guest `expected_cr2` marker exists)
+  and the bogus pointer is the firmware constant itself, carried
+  in the BUG header. A clean boot fails this mode — the SSDT did
+  not bite (not attached) or the fix leaked in.
+- **`expect-acpi-clean` (patched) PASS:** no page-fault BUG, no
+  `Oops: [#1]`, no `Kernel panic`, no `acpi-device-absent`, the
+  `acpi-device-present … hid=INT0001` marker (DEV0 enumerated,
+  bogus `_EJD` ignored via `AE_TYPE` — `acpi_bus_attach()` only
+  registers a dock dependent device on success), and the guest
+  `done` marker. A clean boot without the device fails: it
+  proves nothing about `_EJD` handling.
+
+**Kernel config (asserted `=y`):** `ACPI` (menuconfig bool,
+`drivers/acpi/Kconfig:9-17`, default y on x86 — forced anyway so
+a defconfig drift fails loud). `scan.o` is unconditional in the
+ACPI core (`drivers/acpi/Makefile:43`), so no sub-option is
+needed. No test patch exists: the QEMU-attached crafted SSDT is
+the test vehicle, since the bug fires during boot scan before
+any in-kernel test could run.
+
+Manual local run (acpi legs, Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=acpi
+python3 ci/guest/make_acpi_ssdt.py /tmp/ejd-ssdt.aml
+# baseline leg (no patch; MUST fault during boot scan):
+APPLY_PATCH=false PATCH_FILES="" bash ci/scripts/build-kernel.sh
+REPRO_SCRIPT=$PWD/ci/scripts/repro-acpi.sh \
+EXTRA_REQUIRED_APPLETS="cat ls" \
+  bash ci/scripts/make-initramfs.sh
+ACPI_SSDT=/tmp/ejd-ssdt.aml bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-acpi-crash
+# patched leg: APPLY_PATCH=true PATCH_FILES="acpi-ejd-typecheck-fix.patch",
+# ... rebuild, then check with expect-acpi-clean.
+```
+
+**Assumptions to validate on first CI run:** (1) QEMU installs
+the `-acpitable file=…` SSDT alongside the machine DSDT and the
+kernel loads/scans it (the guest `acpi-device-present` marker on
+the patched leg, and the scan-path RIP on the baseline leg, are
+the confirmations — both fail loud if the table is rejected).
+(2) ACPICA accepts the hand-encoded AML (`Scope (\_SB)` +
+`Device`/`Name`/`Method` with single-byte PkgLengths; encoded
+and self-checked against the in-tree parser's PkgLength
+semantics in `acpica/psargs.c`). (3) The baseline fault RIP names
+one of the scan-path symbols alternated in the checker (the
+first dereference is `pathname[0]` inside `acpi_get_handle()`);
+if a future toolchain inlines differently and the RIP names an
+unlisted frame, the crash mode fails loud for re-anchoring —
+never a silent pass. (4) `oops=panic` on the QEMU cmdline turns
+the pre-`/init` scan fault into the `Kernel panic` the crash
+mode also requires.
 
 ## History: generic PCI BAR-bind harness
 

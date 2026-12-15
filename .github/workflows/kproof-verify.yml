@@ -197,7 +197,26 @@ name: kproof kernel verify
 # A semid-collision failure (helper INCONCLUSIVE marker) fails BOTH
 # modes by design. See findings7/fix-ipc-harness.md.
 #
-# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk,led,ipc} x {baseline, patched} = 24 jobs
+# acpi (driver=acpi; patches/acpi-ejd-typecheck-fix.patch, the
+# ACPI_TYPE_STRING check on the _EJD result in acpi_bus_get_ejd(),
+# drivers/acpi/scan.c):
+#   baseline (NO patch): the crafted SSDT generated below
+#            (ci/guest/make_acpi_ssdt.py; \_SB.DEV0 _EJD returns the
+#            Integer 0x4141414141414141) is attached with
+#            `-acpitable file=...` and faults the boot-time ACPI
+#            scan (checker mode expect-acpi-crash: page-fault BUG +
+#            co-located RIP naming acpi_get_handle/acpi_bus_attach
+#            etc. + Kernel panic, pre-/init).
+#   patched  (fix patch): same SSDT, _EJD ignored (AE_TYPE), boot
+#            reaches /init with INT0001 present (checker mode
+#            expect-acpi-clean).
+# Guest driver: ci/scripts/repro-acpi.sh (presence check + done).
+# Kernel built with CONFIG_ACPI=y. No test patch exists -- the
+# crafted SSDT attached by QEMU is the test vehicle (the bug fires
+# during boot scan, before any guest action). See
+# findings8/fix-acpi.md.
+#
+# Matrix: {driver=sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk,led,ipc,acpi} x {baseline, patched} = 26 jobs
 # (fail-fast: false), named "<driver> baseline|patched". The matrix
 # `apply_patch` flag is the patched-vs-baseline discriminator (job
 # naming, checkpatch gating, checker mode); the ordered patch list
@@ -207,7 +226,9 @@ name: kproof kernel verify
 # baseline leg applies the test patch alone; order matters on the
 # patched leg: fix first, tests second), the selinux baseline leg
 # applies NOTHING (build_apply_patch=false, patch_files=""), and the
-# selinux patched leg applies the fix patch alone.
+# selinux patched leg applies the fix patch alone; the acpi legs
+# follow the selinux shape (baseline applies nothing, patched
+# applies acpi-ejd-typecheck-fix.patch alone).
 #
 # The earlier generic PCI BAR-bind matrix is retired from this
 # workflow (its last driver, intel-ish, is superseded by sbitmap; see
@@ -478,6 +499,23 @@ jobs:
             apply_patch: true
             build_apply_patch: "true"
             patch_files: "ipc-sem-undo-ns-fix.patch"
+          # driver=acpi, two legs (no test patch exists; the crafted
+          # SSDT attached via QEMU -acpitable is the proof -- _EJD is
+          # evaluated during boot scan, before /init).
+          #   baseline: apply_patch=false, build_apply_patch=false,
+          #             patch_files="" -> applies nothing
+          #             -> expect-acpi-crash
+          #   patched:  apply_patch=true, build_apply_patch=true,
+          #             patch_files=acpi fix alone
+          #             -> expect-acpi-clean
+          - driver: acpi
+            apply_patch: false
+            build_apply_patch: "false"
+            patch_files: ""
+          - driver: acpi
+            apply_patch: true
+            build_apply_patch: "true"
+            patch_files: "acpi-ejd-typecheck-fix.patch"
     steps:
       - name: Checkout test repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -599,7 +637,9 @@ jobs:
           # the same shape (both "true", baseline = test patch
           # alone, patched = fix THEN test); the ipc legs follow
           # the selinux shape (baseline "false"/empty, patched
-          # "true" with ipc-sem-undo-ns-fix.patch alone).
+          # "true" with ipc-sem-undo-ns-fix.patch alone); the acpi
+          # legs follow the selinux shape (patched "true" with
+          # acpi-ejd-typecheck-fix.patch alone).
           # matrix.apply_patch above is
           # the separate patched-vs-baseline discriminator for
           # naming/checkpatch/checker mode. PATCH_FILES is the
@@ -695,6 +735,22 @@ jobs:
             -o "$RUNNER_TEMP/ipc_semundo_trigger" ci/guest/ipc_semundo_trigger.c
           ls -l "$RUNNER_TEMP/ipc_semundo_trigger"
           file "$RUNNER_TEMP/ipc_semundo_trigger" | grep -qi 'statically linked'
+
+      # Crafted ACPI SSDT (acpi legs only): ci/guest/make_acpi_ssdt.py
+      # hand-encodes a complete 81-byte SSDT (rev 2, valid checksum,
+      # self-checked by the generator: header length/checksum and
+      # the three AML PkgLengths) whose \_SB.DEV0 _EJD method returns
+      # the Integer 0x4141414141414141 instead of a pathname string.
+      # Attached to QEMU with -acpitable (run-qemu.sh, ACPI_SSDT env
+      # below) on these legs only; the baseline kernel faults on it
+      # during boot-time ACPI scan, before /init. python3 is on the
+      # ubuntu runner by default. See findings8/fix-acpi.md.
+      - name: Generate crafted ACPI SSDT
+        if: ${{ matrix.driver == 'acpi' }}
+        run: |
+          python3 ci/guest/make_acpi_ssdt.py "$RUNNER_TEMP/ejd-ssdt.aml"
+          ls -l "$RUNNER_TEMP/ejd-ssdt.aml"
+          python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert d[:4]==b'SSDT' and sum(d)%256==0, 'bad SSDT header/checksum'; print('SSDT ok:', len(d), 'bytes')" "$RUNNER_TEMP/ejd-ssdt.aml"
 
       # GFS2 filesystem image (gfs2 legs only): a pristine 64MiB
       # lock_nolock image, gzipped for packing as /gfs2-image.gz.
@@ -795,6 +851,16 @@ jobs:
             REPRO_BINARY_DEST="ipc_semundo_trigger" \
             EXTRA_REQUIRED_APPLETS="setsid cat" \
               bash ci/scripts/make-initramfs.sh
+          elif [ "$JOB_DRIVER" = "acpi" ]; then
+            # Guest finisher only (no helper binary, no image: the
+            # crafted SSDT is attached by QEMU -acpitable, and the
+            # fault/ignore happens during boot scan before /init);
+            # applets asserted are exactly what repro-acpi.sh
+            # invokes beyond the default set (cat for the sysfs hid
+            # read, ls for the absent-device inventory).
+            REPRO_SCRIPT="$GITHUB_WORKSPACE/ci/scripts/repro-acpi.sh" \
+            EXTRA_REQUIRED_APPLETS="cat ls" \
+              bash ci/scripts/make-initramfs.sh
           else
             bash ci/scripts/make-initramfs.sh
           fi
@@ -825,6 +891,10 @@ jobs:
           KPROOF_BAR: ${{ matrix.bar }}
           KPROOF_OFF: ${{ matrix.offset }}
           KPROOF_DEVHINT: ${{ matrix.devhint }}
+          # ACPI legs only: the crafted SSDT generated above,
+          # attached by run-qemu.sh as -acpitable file=... when
+          # KPROOF_DRIVER=acpi (empty on other legs; ignored there).
+          ACPI_SSDT: ${{ matrix.driver == 'acpi' && format('{0}/ejd-ssdt.aml', runner.temp) || '' }}
         run: |
           # The Evaluate step below supersedes the QEMU rc by design
           # (audit m4): it gates on serial-log content, so a timeout
@@ -947,6 +1017,16 @@ jobs:
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-ipc-clean
             else
               bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-ipc-crash
+            fi
+          elif [ "$JOB_DRIVER" = "acpi" ]; then
+            # ACPI _EJD type confusion: baseline must fault during
+            # boot scan on the crafted SSDT (BUG + RIP in the scan
+            # path + panic); patched must boot clean with INT0001
+            # present (bogus _EJD ignored) and guest done.
+            if [ "$APPLY_PATCH" = "true" ]; then
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-acpi-clean
+            else
+              bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-acpi-crash
             fi
           elif [ "$APPLY_PATCH" = "true" ]; then
             bash ci/scripts/check-log.sh "$SERIAL_LOG" expect-kunit-pass

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: ACPI: check _EJD return type in acpi_bus_get_ejd()
+
+acpi_evaluate_object() is untyped. acpi_bus_get_ejd() passed
+obj->string.pointer from the _EJD result to acpi_get_handle()
+without checking obj->type. In union acpi_object,
+string.pointer aliases integer.value at the same offset, so a
+malformed _EJD method returning an Integer makes the integer
+value itself the pathname pointer: acpi_get_handle() then
+dereferences it as a string (pathname[0] in
+acpi_get_handle()) and faults on a bogus address.
+
+_EJD is specified to return a pathname string. Check
+obj->type == ACPI_TYPE_STRING before using it, mirroring
+acpi_get_subsystem_id() (drivers/acpi/utils.c) and the
+ACPI_TYPE_PACKAGE check for _PRx results in this file.
+On a type mismatch return AE_TYPE; the caller,
+acpi_bus_attach(), already ignores failures from
+acpi_bus_get_ejd() (it registers a dock dependent device
+only on success), so a malformed _EJD now simply yields no
+EJD dependency and enumeration continues.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+ drivers/acpi/scan.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+diff --git a/drivers/acpi/scan.c b/drivers/acpi/scan.c
+--- a/drivers/acpi/scan.c
++++ b/drivers/acpi/scan.c
+@@ -981,10 +981,13 @@ acpi_status acpi_bus_get_ejd(acpi_handle handle, acpi_handle *ejd)
+ 		return status;
+ 
+ 	status = acpi_evaluate_object(handle, "_EJD", NULL, &buffer);
+ 	if (ACPI_SUCCESS(status)) {
+ 		obj = buffer.pointer;
+-		status = acpi_get_handle(ACPI_ROOT_OBJECT, obj->string.pointer,
+-					 ejd);
++		if (!obj || obj->type != ACPI_TYPE_STRING)
++			status = AE_TYPE;
++		else
++			status = acpi_get_handle(ACPI_ROOT_OBJECT, obj->string.pointer,
++						 ejd);
+ 		kfree(buffer.pointer);
+ 	}
+ 	return status;

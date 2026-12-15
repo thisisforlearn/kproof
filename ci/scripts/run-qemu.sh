@@ -27,8 +27,9 @@
 #                     when set (the sbitmap guest finisher needs no
 #                     cmdline parameters and ignores the token). The
 #                     ehci legs additionally get an explicit EHCI PCI
-#                     device (see the qemu_args block below); every
-#                     other leg's device list is unchanged.
+#                     device, and the acpi legs an extra crafted SSDT
+#                     via -acpitable (see the qemu_args blocks below);
+#                     every other leg's device list is unchanged.
 #   KPROOF_BAR      - decimal BAR index (0|2 in the BAR matrix); forwarded
 #                     as kproof_bar=
 #   KPROOF_OFF      - fault offset within the BAR cookie, hex with 0x
@@ -71,6 +72,11 @@
 #                     (default: ne2k_pci; the dw_mmc_pci leg relies on
 #                     the machine-integrated piix3-ide, NOT on this)
 #   QEMU_DEBUG_LOG  - QEMU -d log file (default: qemu-debug.log)
+#   ACPI_SSDT       - crafted SSDT AML binary (ci/guest/make_acpi_ssdt.py
+#                     output) attached as `-acpitable file=...` ONLY
+#                     when KPROOF_DRIVER=acpi (required and existence-
+#                     checked on those legs; ignored otherwise, so all
+#                     other legs' QEMU argv stays byte-identical)
 #   QEMU_EXTRA_D    - extra comma-separated QEMU -d flags appended to the
 #                     default `int,guest_errors` (default: empty). Opt-in
 #                     diagnostic only: instruction-trace flags log every
@@ -229,6 +235,23 @@ qemu_args=(
 # other legs' QEMU argv stays byte-identical.
 if [ "${KPROOF_DRIVER:-}" = "ehci" ]; then
     qemu_args+=(-device usb-ehci)
+fi
+
+# ACPI legs only (KPROOF_DRIVER=acpi): attach the crafted SSDT whose
+# \_SB.DEV0 _EJD method returns an Integer instead of a pathname
+# string (ci/guest/make_acpi_ssdt.py; findings8/fix-acpi.md). The
+# file is a complete SSDT (36-byte header incl. revision 2 and a
+# valid checksum) so `-acpitable file=...` alone is enough -- QEMU
+# installs it alongside the machine's DSDT. The baseline kernel
+# faults on it during boot-time ACPI scan, before /init; the
+# patched kernel ignores the bogus _EJD and DEV0 enumerates.
+# ACPI_SSDT is required on these legs (fail loud if unset/missing,
+# after the serial log was truncated above); ignored on every other
+# leg, so their QEMU argv stays byte-identical.
+if [ "${KPROOF_DRIVER:-}" = "acpi" ]; then
+    [ -n "${ACPI_SSDT:-}" ] || { echo "::error::KPROOF_DRIVER=acpi but ACPI_SSDT is unset/empty (generate the crafted SSDT with ci/guest/make_acpi_ssdt.py first)" >&2; exit 1; }
+    [ -f "$ACPI_SSDT" ] || { echo "::error::ACPI_SSDT='$ACPI_SSDT' not found (generate the crafted SSDT with ci/guest/make_acpi_ssdt.py first)" >&2; exit 1; }
+    qemu_args+=(-acpitable "file=$ACPI_SSDT")
 fi
 
 echo "Running: $QEMU ${qemu_args[*]}"

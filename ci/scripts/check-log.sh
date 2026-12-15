@@ -309,13 +309,37 @@
 #       line is present with its correct values {A=0, B249=1,
 #       B_SEMOP_RC=0} AND no IPC KASAN report AND no Kernel panic.
 #
+#   ACPI _EJD type-confusion modes (no <rip_regex> needed; guest
+#   finisher repro-acpi.sh, crafted SSDT ci/guest/make_acpi_ssdt.py
+#   attached by run-qemu.sh on acpi legs only; findings8/fix-acpi.md).
+#   The SSDT's \_SB.DEV0 returns the Integer 0x4141414141414141
+#   from _EJD; baseline acpi_bus_get_ejd() uses it as a pathname
+#   string.pointer and acpi_get_handle() faults dereferencing it
+#   (pathname[0]) during boot-time ACPI scan, before /init -- so no
+#   guest marker can exist on the baseline leg and CR2 arithmetic
+#   (BAR modes) does not apply. The fault is tied to _EJD by the
+#   co-located RIP naming the scan path instead.
+#   expect-acpi-crash (baseline): PASS requires a page-fault BUG
+#       header with a co-located (30-line window, BAR construction)
+#       `RIP: 0010:acpi_get_handle|acpi_ns_get_node|acpi_bus_get_ejd|
+#       acpi_bus_attach|acpi_bus_scan|acpi_walk_namespace` line and a
+#       "Kernel panic" -- a clean boot FAILS this mode (the SSDT
+#       did not bite: not attached, or the fix leaked in). Done not
+#       required (panic pre-/init).
+#   expect-acpi-clean (patched): PASS requires NO page-fault BUG,
+#       no `Oops: [#1]`, no Kernel panic, the guest's
+#       `acpi-device-present ... hid=INT0001` marker (DEV0
+#       enumerated, bogus _EJD ignored) and the guest `done`
+#       marker. A clean boot without the device (SSDT not attached)
+#       FAILS -- it proves nothing about _EJD handling.
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-acpi-crash|expect-acpi-clean|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-acpi-crash|expect-acpi-clean|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -329,14 +353,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-led-pass|expect-led-crash|expect-ipc-crash|expect-ipc-clean|expect-acpi-crash|expect-acpi-clean) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-ipc-crash, expect-ipc-clean, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-ipc-crash, expect-ipc-clean, expect-acpi-crash, expect-acpi-clean, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -520,6 +544,38 @@ if [ "$MODE" = "expect-led-crash" ] || [ "$MODE" = "expect-led-pass" ]; then
             break
         fi
     done < <(grep -nE "$OOPS_HDR_RE|BUG: kernel NULL pointer dereference" "$LOG" || true)
+fi
+
+# ACPI _EJD baseline signature: page-fault BUG header with a
+# co-located RIP naming the _EJD/scan path (30-line BAR window).
+# The bogus pathname pointer is the firmware integer constant
+# itself, dereferenced first at pathname[0] in acpi_get_handle()
+# (drivers/acpi/acpica/nsxfname.c:77); acpi_ns_get_node is the
+# next frame if the first-byte check is passed by some other
+# crafted value, and acpi_bus_get_ejd/acpi_bus_attach/
+# acpi_bus_scan/acpi_walk_namespace cover inlining of the
+# (exported but possibly inlined at -O2 in some configs) intermediate
+# frames. CR2 is deliberately NOT checked: there is no guest
+# expected_cr2 marker (the fault is pre-/init) and the BUG header
+# already carries the fault address. Computed for both acpi modes
+# (the clean mode vetoes on it).
+ACPI_RIP_RE='RIP: 0010:(acpi_get_handle|acpi_ns_get_node|acpi_bus_get_ejd|acpi_bus_attach|acpi_bus_scan|acpi_walk_namespace)(\+0x[0-9a-f]+)?'
+acpi_bug_seen=false
+acpi_crash_ok=false
+if [ "$MODE" = "expect-acpi-crash" ] || [ "$MODE" = "expect-acpi-clean" ]; then
+    while IFS= read -r bugline; do
+        acpi_bug_seen=true
+        lineno=${bugline%%:*}
+        case "$lineno" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        start=$((lineno + 1))
+        end=$((lineno + 30))
+        if sed -n "${start},${end}p" "$LOG" | grep -qE "$ACPI_RIP_RE"; then
+            acpi_crash_ok=true
+            break
+        fi
+    done < <(grep -nE "$OOPS_HDR_RE" "$LOG" || true)
 fi
 
 # CR2 must equal BAR port + PIO_OFFSET (0x10000) + fault offset.
@@ -1108,7 +1164,50 @@ expect-ipc-clean)
     fi
     echo "PASS: IPC sem_undo keyed by namespace on patched kernel (variant A {A=0,B=5}, variant B {A=0,B249=1,rc=0}, guest done, no sanitizer report)"
     ;;
+expect-acpi-crash)
+    # Baseline signature: the crafted SSDT's integer _EJD is used
+    # as a pathname during boot scan and faults in the scan path.
+    # PASS requires the co-located BUG/RIP pair and a Kernel panic
+    # (oops=panic on the QEMU cmdline). Done not required -- the
+    # panic is pre-/init, so the guest finisher never runs. A clean
+    # boot (done marker, no BUG) FAILS here: the SSDT did not bite
+    # (not attached) or the fix leaked into the baseline kernel.
+    if [ "$acpi_crash_ok" != true ]; then
+        if [ "$acpi_bug_seen" = true ]; then
+            fail "baseline: page-fault BUG present but no co-located RIP naming acpi_get_handle/acpi_ns_get_node/acpi_bus_get_ejd/acpi_bus_attach/acpi_bus_scan within the following 30 lines (fault is not attributed to the _EJD scan path; see log tail above)"
+        fi
+        fail "baseline: no 'BUG: unable to handle page fault for address:' header with a co-located RIP naming the _EJD scan path within 30 lines (the crafted SSDT did not fault the boot scan -- SSDT not attached by QEMU, _EJD not evaluated, or the fix leaked in; a clean boot proves nothing)"
+    fi
+    grep -qE 'Kernel panic' "$LOG" || \
+        fail "baseline: BUG/RIP signature present but no 'Kernel panic' in $LOG (expected oops=panic termination during boot scan)"
+    echo "PASS: ACPI _EJD type confusion reproduced on baseline (page-fault BUG header + co-located RIP naming acpi_get_handle/acpi_ns_get_node/acpi_bus_get_ejd/acpi_bus_attach/acpi_bus_scan within 30 lines + Kernel panic during boot scan; no done marker required)"
+    ;;
+expect-acpi-clean)
+    # Patched kernel: the bogus integer _EJD is rejected with
+    # AE_TYPE and ignored (acpi_bus_attach only registers the dock
+    # dependent device on success), so DEV0 enumerates and the
+    # guest reaches /init. PASS requires no BUG/Oops/panic, the
+    # guest's device-present marker for INT0001 (proving the SSDT
+    # actually loaded and enumerated -- a clean boot without it is
+    # a setup failure, not a pass), no device-absent marker, and
+    # the guest done marker.
+    [ "$acpi_bug_seen" = false ] || fail "patched kernel still page-faults (BUG header present; see log tail above)"
+    if grep -qE 'Oops: [0-9a-f]+ \[#1\]' "$LOG"; then
+        fail "patched kernel oopsed (see log tail above)"
+    fi
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    if grep -q 'acpi-device-absent' "$LOG"; then
+        fail "patched leg: guest logged 'acpi-device-absent' (no INT0001 device enumerated -- the crafted SSDT was not attached/loaded, a harness setup failure; see log tail above)"
+    fi
+    grep -qE 'KPROOF-REPRO: acpi-device-present path=/sys/bus/acpi/devices/[^[:space:]]+ hid=INT0001' "$LOG" || \
+        fail "patched leg: no 'KPROOF-REPRO: acpi-device-present ... hid=INT0001' marker in $LOG (crafted SSDT device DEV0 never enumerated -- SSDT not attached, or guest did not reach /init; a clean boot alone proves nothing about _EJD handling)"
+    grep -q 'KPROOF-REPRO: done' "$LOG" || \
+        fail "patched leg: no 'KPROOF-REPRO: done' marker in $LOG (guest finisher did not complete)"
+    echo "PASS: ACPI _EJD type confusion fixed on patched kernel (no BUG/Oops/panic, INT0001 device present with bogus _EJD ignored, guest done)"
+    ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-ipc-crash, expect-ipc-clean, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-led-pass, expect-led-crash, expect-ipc-crash, expect-ipc-clean, expect-acpi-crash, expect-acpi-clean, expect-crash or expect-clean)"
     ;;
 esac
