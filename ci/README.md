@@ -42,6 +42,8 @@ two-leg discriminator — see **SELinux policydb leak harness** below.
 | `rslib patched` | `true` | `lib-rslib-prim-fix.patch lib-rslib-prim-test.patch` (fix **then** tests) | `expect-rslib-pass` | `init_rs_gfp(…prim=5…)` returns `NULL` promptly; every `rslib_prim` case `ok`, no hang line, no panic; guest finishes |
 | `ehci baseline` | `false` | *(none — empty `patch_files`, `build_apply_patch=false`)* | `expect-ehci-crash` | Guest writes `-2147483648` to the EHCI controller's `companion` sysfs attribute; negating `INT_MIN` in `companion_store()` is signed-overflow UB: kernel UBSAN `negation-overflow` report for `ehci-sysfs.c`, then `-ENOENT` from the range check; guest still finishes (recover mode) and prints done. **NO-GO if the attr is absent** (`companion-attr-absent` marker; both modes fail) |
 | `ehci patched` | `true` | `usb-ehci-companion-fix.patch` (fix alone) | `expect-ehci-clean` | Same write rejected with `-EINVAL` before the negation: write rc != 0, guest done, no `ehci-sysfs` UBSAN report (unrelated UBSAN reports are not vetoed) |
+| `clk baseline` | `false` | `clk-rate-range-test.patch` (test patch **only**) | `expect-clk-fail` | `clk_range_test_disjoint_rollback` EXPECT-fails: the rejected disjoint `[3000, 4000]` range stays registered, the aggregate boundaries invert to `[3000, 2000]`, `clk_set_rate(user1, 1500)` fails and `clk_round_rate(user1, 1500)` returns `3000`; guest still reaches `/init` and finishes |
+| `clk patched` | `true` | `clk-rate-range-fix.patch clk-rate-range-test.patch` (fix **then** tests) | `expect-clk-pass` | Every `clk-range-test` case `ok`, including the rollback case; guest reaches `/init` and finishes |
 
 `matrix.apply_patch` is the workflow-local patched/baseline
 discriminator (job naming, checkpatch gating, checker mode). The Build
@@ -112,8 +114,8 @@ hang, test not built-in), not that the tests failed.
 
 | File | Role |
 |---|---|
-| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci} × {baseline, patched}` = 18 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, ehci legs pack `repro-ehci.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs, `-device usb-ehci` on ehci legs only via `run-qemu.sh`) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`; ehci legs use `expect-ehci-crash`/`expect-ehci-clean`) → upload logs |
-| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); for `ehci`, `USB` + `USB_PCI` + `USB_EHCI_HCD` + `USB_EHCI_PCI` asserted `=y` (`USB_EHCI_ROOT_HUB_TT` **disabled**, so `ehci_is_TDI` is the constant 0 and the companion attr is always created) plus `UBSAN` + `UBSAN_SHIFT` with `UBSAN_TRAP` disabled (mirroring gfs2) **and** `UBSAN_INTEGER_WRAP` (+ its `BROKEN` gate, asserted) — the only `-fsanitize=signed-integer-overflow` source in this tree; `UBSAN_SHIFT` alone cannot instrument the negation (see **EHCI companion harness** below); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
+| `.github/workflows/kproof-verify.yml` | orchestration: `{sbitmap,selinux,gfs2,jffs2,plx_dma,gpio-merrifield,bitmap,rslib,ehci,clk} × {baseline, patched}` = 20 jobs (names `"<driver> baseline\|patched"`, `fail-fast: false`) → clone pinned kernel → checkpatch (patched legs only, all top-level `patches/*.patch`) → build kernel (`PATCH_FILES`/`APPLY_PATCH` from the matrix) → compile SELinux trigger (selinux legs, `gcc -static`) → create GFS2 image (`mkfs.gfs2 -p lock_nolock`, gfs2 legs only) → compile JFFS2 reproducer (`gcc -static -pthread`, jffs2 legs only) → initramfs (plx_dma legs pack `repro-plx.sh`, gpio-merrifield legs pack `repro-gpio-merrifield.sh`, ehci legs pack `repro-ehci.sh`, no helper/image) → QEMU (`enforcing=0 kmemleak=on` on selinux legs, `QEMU_SMP=4` on jffs2 legs, `kproof_bar=0 kproof_off=0x238 kproof_devhint=ne2k` on plx_dma legs, `kproof_bar=1 kproof_off=0x00 kproof_devhint=piix3-ide` on gpio-merrifield legs, `-device usb-ehci` on ehci legs only via `run-qemu.sh`) → evaluate (plx_dma and gpio-merrifield legs reuse the BAR `expect-crash`/`expect-clean` modes with the matrix `rip_re`; ehci legs use `expect-ehci-crash`/`expect-ehci-clean`; clk legs use `expect-clk-fail`/`expect-clk-pass`) → upload logs |
+| `ci/scripts/build-kernel.sh` | defconfig + built-in (asserted `=y` after `olddefconfig`): for `sbitmap`, `KUNIT` + `SBITMAP` + `SBITMAP_KUNIT_TEST`; for `selinux`, `SECURITY` + `SECURITY_NETWORK` + `SECURITY_SELINUX` + `SECURITY_SELINUX_DEVELOP` + `SECURITYFS` + `DEBUG_KERNEL` + `DEBUG_KMEMLEAK` + `DEBUG_FS` + `SLUB_DEBUG` (deps `AUDIT`/`NET`/`INET`/`SLUB`/`SYSFS`/`PROC_FS` forced too, `SLUB_TINY` + `SECURITY_SELINUX_BOOTPARAM` disabled, kmemleak pool 100000); for `gfs2`, `GFS2_FS` + `BLK_DEV_LOOP` + `UBSAN` + `UBSAN_SHIFT` (`UBSAN_TRAP` + `GFS2_FS_LOCKING_DLM` disabled; lock_nolock is built into GFS2 — no separate symbol); for `jffs2`, `MTD` + `JFFS2_FS` + `MTD_BLOCK2MTD` + `MTD_BLOCK` + `BLK_DEV_LOOP` + `FHANDLE` (all built-in: the reproducer writes the block2mtd sysfs parameter itself, which the built-in driver accepts after init — no module to pack); for `plx_dma`, `PLX_DMA` (depends on `PCI` only, `drivers/dma/Kconfig:552-555`) + `DMA_ENGINE` asserted (auto-selected by `PLX_DMA`; the assert proves the select survived `olddefconfig`); for `gpio-merrifield`, `GPIOLIB` + `X86_EXTENDED_PLATFORM` + `X86_PLATFORM_DEVICES` + `X86_INTEL_MID` + `GPIO_MERRIFIELD` forced and asserted `=y`, plus `GPIO_TANGIER` asserted (auto-selected by `GPIO_MERRIFIELD`; the chain is satisfiable on the x86_64 defconfig base — `X86_64` satisfies `X86_64 || (EXPERT && PCI_GOANY)`, no `EXPERT`/`COMPILE_TEST` needed; see the chain comment in `build-kernel.sh`); for `ehci`, `USB` + `USB_PCI` + `USB_EHCI_HCD` + `USB_EHCI_PCI` asserted `=y` (`USB_EHCI_ROOT_HUB_TT` **disabled**, so `ehci_is_TDI` is the constant 0 and the companion attr is always created) plus `UBSAN` + `UBSAN_SHIFT` with `UBSAN_TRAP` disabled (mirroring gfs2) **and** `UBSAN_INTEGER_WRAP` (+ its `BROKEN` gate, asserted) — the only `-fsanitize=signed-integer-overflow` source in this tree; `UBSAN_SHIFT` alone cannot instrument the negation (see **EHCI companion harness** below); for `clk`, `COMMON_CLK` + `KUNIT` + `CLK_KUNIT_TEST` asserted `=y` (see **clk rate-range rollback harness** below); plus the generic `PCI`, `DEBUG_INFO_NONE`, `BLK_DEV_INITRD`, `RD_GZIP`, `SERIAL_8250`, `SERIAL_8250_CONSOLE`, `BINFMT_SCRIPT`, `DEVTMPFS`; builds `bzImage` only (no `modules_install`); applies `$PATCH_FILES` (space-separated basenames under `patches/`, in order, no glob-all fallback; `APPLY_PATCH=true` with an empty list or a listed-but-missing file fails loud, naming the file; `APPLY_PATCH=false` with an empty list applies nothing — the selinux/gfs2/jffs2/plx_dma/gpio-merrifield baseline legs) |
 | `ci/scripts/repro-sbitmap-kunit.sh` | minimal guest finisher `/init` runs: arms a 180 s watchdog subshell, mounts proc/sys/devtmpfs, logs `KPROOF-REPRO: guest reached init` and `KPROOF-REPRO: done`, powers off. No cmdline parameters, no `setsid` (nothing in the guest can oops — the cases already ran before `/init`) |
 | `ci/scripts/repro-selinux-leak.sh` | SELinux guest driver `/init` runs on selinux legs: 240 s watchdog, mounts proc/sysfs/selinuxfs/debugfs, clears kmemleak, `SLAB-BEFORE`, runs `/selinux_trigger`, two scan rounds, kmemleak dump between markers, `SLAB-AFTER`, done marker only if the trigger completed |
 | `ci/guest/selinux_trigger.c` | static C trigger (compiled `gcc -static` in the workflow, packed as `/selinux_trigger`): embeds the exact 65-byte payload, 100× single `write()` per fresh open to `/sys/fs/selinux/load`, prints `LOAD_ATTEMPT`/`WRITE_RC=-22 count=100` markers, exits 0 iff all 100 are `-22` |
@@ -125,7 +127,7 @@ hang, test not built-in), not that the tests failed.
 | `ci/scripts/repro-gpio-merrifield.sh` | Merrifield GPIO guest driver `/init` runs on gpio-merrifield legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `gpio-merrifield` driver + `setsid`, scans for an I/O-BAR1 device preferring piix3-ide (`8086:7010`, BAR1 = primary IDE cmd port 0x1f0; no INTx requirement — `pci_alloc_irq_vectors` is after the fault), logs the target marker with `expected_cr2` = port+0x10000+0x00, unbinds the native driver, sets `driver_override=gpio-merrifield`, binds from a `setsid` child. Baseline: the probe's first BAR1 `readl` faults and panics the guest mid-bind (no done). Patched (bind rc != 0): prints done (see **gpio-merrifield BAR1 probe harness** below) |
 | `ci/scripts/repro-ehci.sh` | EHCI guest driver `/init` runs on ehci legs: 180 s watchdog, mounts proc/sys/devtmpfs, `panic_on_oops=1`, preflights the built-in `ehci-pci` driver + `setsid`, locates the `companion` attribute (primary: `/sys/bus/pci/devices/<bdf>/companion`; absent → `companion-attr-absent` marker, **no done**, poweroff — a harness NO-GO both checker modes fail on), logs `companion-attr-found path=…` + the current value, writes `-2147483648` from a `setsid` child, logs `companion write attempt returned rc=…`, re-reads the attr, prints done (see **EHCI companion INT_MIN harness** below) |
 | `ci/scripts/run-qemu.sh` | QEMU: `-machine pc`, `-cpu max`, 512M RAM, `-device ne2k_pci,romfile=` (plus `-device usb-ehci` **only** when `KPROOF_DRIVER=ehci`, appended after the shared argv so other legs are unchanged), `-nic none`, serial → log, `-d int,guest_errors` debug log (extra `-d` flags only via the opt-in `QEMU_EXTRA_D`). Forwards `KPROOF_DRIVER/KPROOF_BAR/KPROOF_OFF/KPROOF_DEVHINT` env to the guest as validated `kproof_*=` cmdline tokens **only when the env var is set and non-empty** — the sbitmap legs omit BAR/OFF/DEVHINT, so no empty tokens are emitted and the finisher needs no parameters (the plx_dma legs set BAR=0/OFF=0x238/DEVHINT=ne2k from the matrix; the gpio-merrifield legs set BAR=1/OFF=0x00/DEVHINT=piix3-ide). `KPROOF_APPEND_EXTRA` (validated plain `key=value` tokens, e.g. `enforcing=0 kmemleak=on` on selinux legs, **never** `selinux=0`) is appended the same guarded way |
-| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang\|expect-ehci-crash\|expect-ehci-clean>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below), and the EHCI `expect-ehci-crash`/`expect-ehci-clean` gates (see **EHCI companion INT_MIN harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
+| `ci/scripts/check-log.sh` | `check-log.sh <log> <expect-kunit-pass\|expect-kunit-fail\|expect-leak\|expect-noleak\|expect-gfs2-crash\|expect-gfs2-clean\|expect-jffs2-crash\|expect-jffs2-clean\|expect-bitmap-pass\|expect-bitmap-crash\|expect-rslib-pass\|expect-rslib-hang\|expect-ehci-crash\|expect-ehci-clean\|expect-clk-pass\|expect-clk-fail>` — the KTAP signatures above, the SELinux leak gates below, the GFS2 UBSAN/EIO gates, the JFFS2 BUG-header/RIP-window + rc=137-iteration gates, and the lib bitmap/rslib gates (see **lib bitmap shift + rslib prim harness** below), the EHCI `expect-ehci-crash`/`expect-ehci-clean` gates (see **EHCI companion INT_MIN harness** below), and the clk `expect-clk-fail`/`expect-clk-pass` gates (see **clk rate-range rollback harness** below). (The historical BAR modes `expect-crash`/`expect-clean` with a `<rip_regex>` third argument are retained intact and reused verbatim by the plx_dma and gpio-merrifield legs — see **PLX DMA fault-on-unbind harness** and **gpio-merrifield BAR1 probe harness** below.) |
 
 Kernel is pinned to the analyzed snapshot `36727e33dc6a` (7.4.0-rc6) by
 default; dispatch with `kernel_ref=master` to test current mainline.
@@ -969,6 +971,81 @@ survives `olddefconfig` (its `cc-option` gates plus the forced
 the 900 s QEMU timeout under TCG. (3) The kernel prints the
 `lib/ubsan.c` negation form exactly as grepped (first-run logs
 confirm; the accepted alternates cover toolchain spellings).
+
+## clk rate-range rollback harness
+
+Proof for `patches/clk-rate-range-fix.patch` (restore
+`old_min`/`old_max` in `clk_set_rate_range_nolock()` when
+`clk_core_check_boundaries()` rejects the new range,
+`drivers/clk/clk.c:2748-2751`; record in
+`findings6/fix-clk.md`). The function stored the new range in the
+consumer's `struct clk` *before* the boundary check and returned
+`-EINVAL` without rolling back, so a rejected disjoint range
+stayed linked in `core->clks` and inverted the aggregate
+boundaries for every later rate operation on the core.
+
+**Test (`patches/clk-rate-range-test.patch`, existing
+`clk-range-test` suite in `drivers/clk/clk_test.c`):** a new case,
+`clk_range_test_disjoint_rollback`, beside the existing
+`clk_range_test_multiple_disjoints_range` (which asserts the same
+`-EINVAL` but then `clk_put()`s both clocks, unlinking the
+rejected consumer and masking the bug). The new case sets user1
+to `[1000, 2000]`, expects user2's disjoint `[3000, 4000]` to fail
+with `-EINVAL`, and — with both consumers still alive — expects
+`clk_set_rate(user1, 1500)` to succeed and
+`clk_round_rate(user1, 1500)` to stay within `[1000, 2000]`. On
+unfixed code the aggregate boundaries are `[3000, 2000]`:
+`clk_set_rate` always fails and `clk_round_rate` returns `3000`,
+so the case EXPECT-fails (no panic). No new config symbol: the
+existing `CONFIG_CLK_KUNIT_TEST` builds the file.
+
+**Guest/checker:** both clk legs use the default minimal finisher
+(`repro-sbitmap-kunit.sh` via the `make-initramfs.sh` default —
+no helper, image, or cmdline tokens; no
+`make-initramfs.sh` change was needed). New `check-log.sh` modes:
+`expect-clk-fail` (baseline: a `not ok` line for
+`clk_range_test_disjoint_rollback` specifically, KTAP header for
+`clk-range-test`, guest done marker; an all-ok suite line fails
+this mode) and `expect-clk-pass` (patched: `ok … -
+clk-range-test` suite line + rollback-case `ok`, zero
+clk-range-test `not ok`, no panic, done). The patterns are
+narrow (suite line + rollback case) because the sibling suites
+`clk-range-maximize-test`/`clk-range-minimize-test` share the
+`clk_range_test_` case prefix; the suite line aggregates all
+cases in the suite, so suite-ok proves the whole suite passed.
+
+**Kernel config (asserted `=y`):** `COMMON_CLK` (menuconfig bool,
+`drivers/clk/Kconfig:21-34`; not in x86_64 defconfig, so forced
+explicitly), `KUNIT`, `CLK_KUNIT_TEST` (tristate,
+`drivers/clk/Kconfig:560-566`, inside `if COMMON_CLK`, depends on
+`KUNIT`, selects `DTC`). The OF-dependent cases in the same
+`clk_test` binary skip without `CONFIG_OF`; `clk-range-test`
+does not need OF.
+
+Manual local run (Linux host with QEMU):
+
+```sh
+export KPROOF_DRIVER=clk
+# baseline leg (test only; rollback case MUST fail):
+APPLY_PATCH=true PATCH_FILES="clk-rate-range-test.patch" \
+  bash ci/scripts/build-kernel.sh
+bash ci/scripts/make-initramfs.sh
+bash ci/scripts/run-qemu.sh || true
+bash ci/scripts/check-log.sh serial.log expect-clk-fail
+# patched leg: PATCH_FILES="clk-rate-range-fix.patch clk-rate-range-test.patch",
+# ... then check with expect-clk-pass.
+```
+
+**Assumptions to validate on first CI run:** (1) the
+`COMMON_CLK`/`KUNIT`/`CLK_KUNIT_TEST` chain survives
+`olddefconfig` on the x86_64 defconfig base — the build asserts
+exact `=y` for each. (2) The whole `clk_test` binary runs at
+boot (it also contains the maximize/minimize and OF suites);
+the OF cases skip without `CONFIG_OF` and take no part in the
+clk-range-test verdict, but any boot-time failure there would
+show in the serial log. (3) KTAP spelling as grepped (case lines
+`clk_range_test_*` with no dash, suite line `clk-range-test`
+with hyphens, per `lib/kunit/test.c`).
 
 ## History: generic PCI BAR-bind harness
 

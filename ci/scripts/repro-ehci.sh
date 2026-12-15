@@ -184,7 +184,11 @@ log "writing -2147483648 to $ATTR (baseline: wrapped negation falls into the -EN
 mkdir -p /tmp 2>/dev/null || true
 ERRF=/tmp/ehci-write.err
 ( : > "$ERRF" ) 2>/dev/null || ERRF=""
-setsid /bin/sh -c "printf '%s\n' '-2147483648' > '$ATTR'" 1>/dev/null 2>"$ERRF"
+if [ -x /ehci_write ]; then
+    setsid /ehci_write "$ATTR" "-2147483648" 1>/dev/null 2>"$ERRF"
+else
+    setsid /bin/sh -c "printf '%s\n' '-2147483648' > '$ATTR'" 1>/dev/null 2>"$ERRF"
+fi
 WRITE_RC=$?
 log "companion write attempt returned rc=$WRITE_RC"
 WRITE_ERR=$(cat "$ERRF" 2>/dev/null || true)

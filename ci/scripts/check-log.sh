@@ -17,6 +17,7 @@
 #   check-log.sh <serial.log> <expect-jffs2-crash|expect-jffs2-clean>
 #   check-log.sh <serial.log> <expect-bitmap-pass|expect-bitmap-crash>
 #   check-log.sh <serial.log> <expect-rslib-pass|expect-rslib-hang>
+#   check-log.sh <serial.log> <expect-clk-pass|expect-clk-fail>
 #   check-log.sh <serial.log> <expect-crash|expect-clean> <rip_regex>
 #   <rip_regex> (BAR modes only) is a grep -E alternation of the
 #   expected faulting / probe-path symbol names for the matrix driver
@@ -238,13 +239,34 @@
 #       ehci-sysfs UBSAN report (unrelated UBSAN reports are not
 #       vetoed -- the check is scoped to this file/site).
 #
+#   Clk modes (no <rip_regex> needed; findings6/fix-clk.md). Suite
+#   "clk-range-test" (drivers/clk/clk_test.c, built by
+#   CONFIG_CLK_KUNIT_TEST=y): case lines use the C function names
+#   (clk_range_test_*, underscores, no dash in this tree), the
+#   suite line is "ok|not ok <n> - clk-range-test" (hyphens).
+#   The patterns are deliberately narrow -- the suite line plus
+#   the rollback case only -- because the sibling suites
+#   clk-range-maximize-test/-minimize-test share the
+#   clk_range_test_ case prefix. The suite line aggregates all
+#   cases in the suite, so a suite-ok line proves every
+#   clk-range-test case passed without enumerating them.
+#   expect-clk-fail (baseline, test patch only): PASS requires a
+#       `not ok` line for clk_range_test_disjoint_rollback
+#       specifically, KTAP header and guest finisher done marker
+#       (EXPECT failures must not stop the boot). An all-ok suite
+#       line FAILS this mode (tests did not bite).
+#   expect-clk-pass (patched, fix + test): PASS requires the
+#       `ok ... clk-range-test` suite line, an ok line for the
+#       rollback case, zero clk-range-test `not ok` lines (suite
+#       or rollback case), KTAP header, done marker, no panic.
+#
 # Adapted from the proven ioat/intel-qep checkers in git history: same
 # sed extraction of expected_cr2 / CR2 and the same bind-rc logic, with
 # the RIP expectation parameterised by <rip_regex> for the matrix.
 set -euo pipefail
 
-LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-crash|expect-clean> [rip_regex]}"
-MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-crash|expect-clean> [rip_regex]}"
+LOG="${1:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-crash|expect-clean> [rip_regex]}"
+MODE="${2:?usage: check-log.sh <serial.log> <expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail|expect-crash|expect-clean> [rip_regex]}"
 RIP_RE="${3:-${RIP_RE:-}}"
 
 fail() {
@@ -258,14 +280,14 @@ fail() {
 [ -s "$LOG" ] || fail "serial log $LOG is empty"
 
 case "$MODE" in
-    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean) ;;
+    expect-kunit-pass|expect-kunit-fail|expect-leak|expect-noleak|expect-gfs2-crash|expect-gfs2-clean|expect-jffs2-crash|expect-jffs2-clean|expect-bitmap-pass|expect-bitmap-crash|expect-rslib-pass|expect-rslib-hang|expect-ehci-crash|expect-ehci-clean|expect-clk-pass|expect-clk-fail) ;;
     expect-crash|expect-clean)
         # BAR modes only: the RIP regex is meaningless for KUnit logs,
         # so it is required here, not unconditionally above.
         [ -n "$RIP_RE" ] || fail "no RIP regex given (third argument, or RIP_RE env)"
         ;;
     *)
-        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-crash or expect-clean)"
+        fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-crash or expect-clean)"
         ;;
 esac
 
@@ -375,6 +397,14 @@ BITMAP_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+
 BITMAP_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?bitmap_shift[[:space:]]*$'
 RSLIB_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?rslib_prim(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
 RSLIB_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?rslib_prim(_[a-z][a-z0-9_]*)?([[:space:]]|$|#)'
+# clk-range-test: narrow patterns (suite line + the rollback case
+# only; see header -- the maximize/minimize sibling suites share
+# the clk_range_test_ prefix and must not match).
+CLK_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?(clk-range-test|clk_range_test_disjoint_rollback)([[:space:]]|$|#)'
+CLK_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?(clk-range-test|clk_range_test_disjoint_rollback)([[:space:]]|$|#)'
+CLK_SUITE_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?clk-range-test[[:space:]]*$'
+CLK_ROLLBACK_NOT_OK_RE='(^|[[:space:]])not[[:space:]]+ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?clk_range_test_disjoint_rollback([[:space:]]|$|#)'
+CLK_ROLLBACK_OK_RE='(^|[[:space:]])ok[[:space:]]+[0-9]+[[:space:]]+(-[[:space:]]+)?clk_range_test_disjoint_rollback([[:space:]]|$|#)'
 lib_ok_count=0
 lib_not_ok_count=0
 lib_common_checks() {
@@ -806,6 +836,37 @@ expect-rslib-pass)
     [ "$lib_ok_count" -gt 0 ] || fail "no rslib_prim 'ok' line (suite or case) in $LOG; rslib_prim KUnit suite produced no pass result"
     echo "PASS: rslib_prim KUnit suite passed ($lib_ok_count ok line(s), 0 not-ok, KTAP header present, guest finisher completed, no hang/panic)"
     ;;
+expect-clk-fail)
+    # Baseline signature (test patch only): the rollback case
+    # fails because the rejected range inverts the aggregate
+    # boundaries. PASS requires that specific not-ok line plus
+    # the KTAP header and the guest finisher; EXPECT failures
+    # must not stop the boot. An all-ok clk-range-test suite
+    # FAILS here (tests did not bite -- clean kernel or fix leak).
+    lib_common_checks clk-range-test "$CLK_OK_RE" "$CLK_NOT_OK_RE"
+    grep -qE "$CLK_ROLLBACK_NOT_OK_RE" "$LOG" || \
+        fail "baseline: no 'not ok ... clk_range_test_disjoint_rollback' line in $LOG (rollback case did not fail -- wrong kernel, or the fix leaked in)"
+    if [ "$lib_not_ok_count" -eq 0 ] && grep -qE "$CLK_SUITE_OK_RE" "$LOG"; then
+        fail "baseline: clk-range-test suite shows all-ok ('ok ... - clk-range-test' suite line; clean run -- the rejected range did not poison later rate ops, wrong kernel or fix leaked in)"
+    fi
+    echo "PASS: clk rate-range rollback tests bite on baseline ($lib_not_ok_count clk-range-test not-ok line(s) incl. clk_range_test_disjoint_rollback, KTAP header present, guest finisher completed)"
+    ;;
+expect-clk-pass)
+    lib_common_checks clk-range-test "$CLK_OK_RE" "$CLK_NOT_OK_RE"
+    if grep -qE 'Kernel panic' "$LOG"; then
+        fail "patched kernel panicked (see log tail above)"
+    fi
+    if [ "$lib_not_ok_count" -gt 0 ]; then
+        echo "clk-range-test not-ok lines in $LOG:" >&2
+        grep -E "$CLK_NOT_OK_RE" "$LOG" >&2 || true
+        fail "patched kernel: $lib_not_ok_count clk-range-test 'not ok' line(s) present (see above); expected the whole clk-range-test suite ok"
+    fi
+    grep -qE "$CLK_SUITE_OK_RE" "$LOG" || \
+        fail "patched kernel: no 'ok ... - clk-range-test' suite line in $LOG (clk-range-test suite did not complete ok)"
+    grep -qE "$CLK_ROLLBACK_OK_RE" "$LOG" || \
+        fail "patched kernel: no 'ok ... clk_range_test_disjoint_rollback' line in $LOG (rollback case missing -- test patch not applied, or suite truncated)"
+    echo "PASS: clk-range-test suite passed (suite ok line + clk_range_test_disjoint_rollback ok, 0 not-ok, KTAP header present, guest finisher completed, no panic)"
+    ;;
 expect-ehci-crash)
     ehci_common_checks
     # Baseline signature (either oracle): a UBSAN negation report
@@ -837,6 +898,6 @@ expect-ehci-clean)
     echo "PASS: EHCI companion_store rejects INT_MIN on patched kernel (attr found, write rc=$ehci_write_rc nonzero, guest done, no ehci-sysfs UBSAN report)"
     ;;
 *)
-    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-crash or expect-clean)"
+    fail "unknown mode '$MODE' (use expect-kunit-pass, expect-kunit-fail, expect-leak, expect-noleak, expect-gfs2-crash, expect-gfs2-clean, expect-jffs2-crash, expect-jffs2-clean, expect-bitmap-pass, expect-bitmap-crash, expect-rslib-pass, expect-rslib-hang, expect-ehci-crash, expect-ehci-clean, expect-clk-pass, expect-clk-fail, expect-crash or expect-clean)"
     ;;
 esac
