@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaibhav Agarwal <contectforbusiness@proton.me>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: ipc/sem: key sem_undo by IPC namespace, not just semid
+
+A sem_undo is per task (or per CLONE_SYSVSEM group), while semids
+are only unique within an IPC namespace. struct sem_undo stored
+just the semid, and __lookup_undo() matched on semid alone. After
+unshare(CLONE_NEWIPC) a task therefore reused its undo for a
+different namespace's set whose semid happened to collide (the
+first set created in a fresh namespace gets semid 0):
+
+- find_alloc_undo() returned a 1-semaphore undo for a
+  250-semaphore set in the new namespace. __do_semtimedop()
+  bounds sem_num by the new array, so perform_atomic_semop()
+  read/wrote semadj[249] past the 1-element allocation.
+- exit_sem() looked the set up in the exiting task's current
+  namespace, applied the old namespace's adjustments to it
+  (also out of bounds when the sizes differ), and deleted the
+  undo from the old array's list_id while holding the wrong
+  array's lock. If the current namespace had no set with that
+  semid, the exit loop also retried the same undo indefinitely.
+
+Key the undo by (ns, semid): store struct ipc_namespace *ns in
+struct sem_undo, set it with get_ipc_ns() when the undo is linked
+to its array, and match both fields in __lookup_undo(). Two undos
+with the same semid in different namespaces can now coexist in
+one sem_undo_list. exit_sem() uses the undo's own namespace, not
+tsk->nsproxy->ipc_ns, so adjustments are applied to the array
+they came from and list_id is removed under that array's lock.
+A size check alone would not fix this: equal-sized sets in
+different namespaces would still cross-apply.
+
+The stored reference is dropped at the only two places that
+unlink and kvfree_rcu() an undo: freeary() (IPC_RMID) and
+exit_sem(). Undos discarded with kvfree() in find_alloc_undo()
+are never linked and never take the reference. put_ipc_ns() only
+queues namespace destruction asynchronously, so calling it from
+freeary() cannot synchronously re-enter freeary() for the same
+namespace.
+
+This mirrors ipc/shm.c, where shmid_kernel and shm_file_data
+already carry their ipc_namespace. ipc/msg.c has no per-task
+undo structure, so it needs no equivalent change.
+
+Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
+---
+diff --git a/ipc/sem.c b/ipc/sem.c
+index b16a877..d093f70 100644
+--- a/ipc/sem.c
++++ b/ipc/sem.c
+@@ -152,6 +152,13 @@ struct sem_undo {
+ 	struct list_head	list_id;	/* per semaphore array list:
+ 						 * all undos for one array */
+ 	int			semid;		/* semaphore set identifier */
++	/*
++	 * Namespace owning the semaphore set. A semid is only unique
++	 * within its namespace, so an undo must be matched by (ns,
++	 * semid) together. A reference to ns is held for the lifetime
++	 * of the undo.
++	 */
++	struct ipc_namespace	*ns;
+ 	short			semadj[];	/* array of adjustments */
+ 						/* one per semaphore */
+ };
+@@ -1151,12 +1158,15 @@ static void freeary(struct ipc_namespace *ns, struct kern_ipc_perm *ipcp)
+ 	/* Free the existing undo structures for this semaphore set.  */
+ 	ipc_assert_locked_object(&sma->sem_perm);
+ 	list_for_each_entry_safe(un, tu, &sma->list_id, list_id) {
++		struct ipc_namespace *undo_ns = un->ns;
++
+ 		list_del(&un->list_id);
+ 		spin_lock(&un->ulp->lock);
+ 		un->semid = -1;
+ 		list_del_rcu(&un->list_proc);
+ 		spin_unlock(&un->ulp->lock);
+ 		kvfree_rcu(un, rcu);
++		put_ipc_ns(undo_ns);
+ 	}
+ 
+ 	/* Wake up all pending processes and let them fail with EIDRM. */
+@@ -1864,25 +1874,27 @@ static inline int get_undo_list(struct sem_undo_list **undo_listp)
+ 	return 0;
+ }
+ 
+-static struct sem_undo *__lookup_undo(struct sem_undo_list *ulp, int semid)
++static struct sem_undo *__lookup_undo(struct sem_undo_list *ulp,
++				      struct ipc_namespace *ns, int semid)
+ {
+ 	struct sem_undo *un;
+ 
+ 	list_for_each_entry_rcu(un, &ulp->list_proc, list_proc,
+ 				spin_is_locked(&ulp->lock)) {
+-		if (un->semid == semid)
++		if (un->semid == semid && un->ns == ns)
+ 			return un;
+ 	}
+ 	return NULL;
+ }
+ 
+-static struct sem_undo *lookup_undo(struct sem_undo_list *ulp, int semid)
++static struct sem_undo *lookup_undo(struct sem_undo_list *ulp,
++				    struct ipc_namespace *ns, int semid)
+ {
+ 	struct sem_undo *un;
+ 
+ 	assert_spin_locked(&ulp->lock);
+ 
+-	un = __lookup_undo(ulp, semid);
++	un = __lookup_undo(ulp, ns, semid);
+ 	if (un) {
+ 		list_del_rcu(&un->list_proc);
+ 		list_add_rcu(&un->list_proc, &ulp->list_proc);
+@@ -1914,7 +1926,7 @@ static struct sem_undo *find_alloc_undo(struct ipc_namespace *ns, int semid)
+ 
+ 	rcu_read_lock();
+ 	spin_lock(&ulp->lock);
+-	un = lookup_undo(ulp, semid);
++	un = lookup_undo(ulp, ns, semid);
+ 	spin_unlock(&ulp->lock);
+ 	if (likely(un != NULL))
+ 		goto out;
+@@ -1957,7 +1969,7 @@ static struct sem_undo *find_alloc_undo(struct ipc_namespace *ns, int semid)
+ 	/*
+ 	 * step 4: check for races: did someone else allocate the undo struct?
+ 	 */
+-	un = lookup_undo(ulp, semid);
++	un = lookup_undo(ulp, ns, semid);
+ 	if (un) {
+ 		spin_unlock(&ulp->lock);
+ 		kvfree(new);
+@@ -1966,6 +1978,7 @@ static struct sem_undo *find_alloc_undo(struct ipc_namespace *ns, int semid)
+ 	/* step 5: initialize & link new undo structure */
+ 	new->ulp = ulp;
+ 	new->semid = semid;
++	new->ns = get_ipc_ns(ns);
+ 	assert_spin_locked(&ulp->lock);
+ 	list_add_rcu(&new->list_proc, &ulp->list_proc);
+ 	ipc_assert_locked_object(&sma->sem_perm);
+@@ -2345,6 +2358,7 @@ void exit_sem(struct task_struct *tsk)
+ 	for (;;) {
+ 		struct sem_array *sma;
+ 		struct sem_undo *un;
++		struct ipc_namespace *ns, *undo_ns;
+ 		int semid, i;
+ 		DEFINE_WAKE_Q(wake_q);
+ 
+@@ -2367,6 +2381,7 @@ void exit_sem(struct task_struct *tsk)
+ 		}
+ 		spin_lock(&ulp->lock);
+ 		semid = un->semid;
++		ns = un->ns;
+ 		spin_unlock(&ulp->lock);
+ 
+ 		/* exit_sem raced with IPC_RMID, nothing to do */
+@@ -2375,7 +2390,7 @@ void exit_sem(struct task_struct *tsk)
+ 			continue;
+ 		}
+ 
+-		sma = sem_obtain_object_check(tsk->nsproxy->ipc_ns, semid);
++		sma = sem_obtain_object_check(ns, semid);
+ 		/* exit_sem raced with IPC_RMID, nothing to do */
+ 		if (IS_ERR(sma)) {
+ 			rcu_read_unlock();
+@@ -2389,7 +2404,7 @@ void exit_sem(struct task_struct *tsk)
+ 			rcu_read_unlock();
+ 			continue;
+ 		}
+-		un = __lookup_undo(ulp, semid);
++		un = __lookup_undo(ulp, ns, semid);
+ 		if (un == NULL) {
+ 			/* exit_sem raced with IPC_RMID+semget() that created
+ 			 * exactly the same semid. Nothing to do.
+@@ -2400,6 +2415,7 @@ void exit_sem(struct task_struct *tsk)
+ 		}
+ 
+ 		/* remove un from the linked lists */
++		undo_ns = un->ns;
+ 		ipc_assert_locked_object(&sma->sem_perm);
+ 		list_del(&un->list_id);
+ 
+@@ -2439,6 +2455,7 @@ void exit_sem(struct task_struct *tsk)
+ 		wake_up_q(&wake_q);
+ 
+ 		kvfree_rcu(un, rcu);
++		put_ipc_ns(undo_ns);
+ 	}
+ 	kfree(ulp);
+ }
