@@ -266,7 +266,7 @@ static void actor_main(struct phase_pipes *pp, const struct phase_cfg *cfg)
 	char c;
 	int a, b, rc;
 
-	close_unneeded(pp, keep, 7);
+	close_unneeded(pp, keep, 9);
 
 	if (unshare(CLONE_NEWUSER) < 0)
 		setup_fail_actor("unshare(CLONE_NEWUSER)");

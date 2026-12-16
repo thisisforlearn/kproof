@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Vaibhav Agarwal <contectforbusiness@proton.me>
 Date: Thu, 11 Dec 2026 12:02:00 +0000
-Subject: [PATCH] HID: intel-ish-hid: ipc: reject non-memory BAR 0 in probe
+Subject: [PATCH v2] HID: intel-ish-hid: ipc: reject non-memory BAR 0 in probe
 
 ish_probe() maps BAR 0 with pcim_iomap_regions() into
 hw->mem_addr and later accesses it with raw readl()/
@@ -42,6 +42,7 @@ the port cookie; CR2=0x1c038 = 0xc000 + PIO_OFFSET 0x10000 +
 git apply --check clean. Harness:
 https://github.com/thisisforlearn/kproof
 
+Fixes: ae02e5d40d5f ("HID: intel-ish-hid: ipc layer")
 Signed-off-by: Vaibhav Agarwal <contectforbusiness@proton.me>
 ---
  drivers/hid/intel-ish-hid/ipc/pci-ish.c | 5 +++++
